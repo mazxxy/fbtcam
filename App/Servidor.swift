@@ -3,6 +3,11 @@
 // Backpressure de proposito: so serializa e envia o proximo quadro quando o
 // anterior terminou de sair. Se a rede nao acompanha, quadros sao PULADOS -
 // quadro velho e pior que quadro nenhum num rastreador.
+//
+// O header JSON leva "caps" (o que esta ligado) e "v": 2 - o PC le e se
+// adapta sozinho. Campos opcionais por quadro: kp2d (17 juntas 2D no espaco
+// do JPEG, se Corpo 2D ligado) e campose (matriz 4x4 do ARKit, coluna a
+// coluna, sempre que o motor for ARKit).
 
 import ARKit
 import Network
@@ -18,10 +23,9 @@ final class Servidor {
     private let ctx = CIContext()   // caro: criar UMA vez
     var enviados = 0
     var estadoConexao = "esperando o PC conectar (porta 8123)"
-
-    // JPEG retrato enviado: 540x720, o mesmo tamanho que o pipeline do PC
-    // ja usa - zero surpresa do outro lado
-    private let escala: CGFloat = 540.0 / 1440.0
+    var caps: [String: Any] = [:]
+    // 540/1440 ou 720/1440; o sensor e 1920x1440 landscape
+    var escalaRGB: CGFloat = 540.0 / 1440.0
 
     func iniciar() {
         let l = try? NWListener(using: .tcp, on: 8123)
@@ -47,45 +51,89 @@ final class Servidor {
         estadoConexao = "esperando o PC conectar (porta 8123)"
     }
 
-    func enviar(frame: ARFrame) {
-        guard conexao != nil, !ocupado, let sd = frame.sceneDepth else { return }
+    // ---- caminho ARKit ---------------------------------------------------
+    func enviar(frame: ARFrame, suavizado: Bool) {
+        guard conexao != nil, !ocupado else { return }
+        guard let sd = suavizado ? frame.smoothedSceneDepth : frame.sceneDepth
+        else { return }
         ocupado = true
 
-        // --- RGB: landscape do sensor -> retrato -> 540x720 -> JPEG -----
-        // .right assume a orientacao padrao do sensor com o aparelho em pe.
-        // Se a imagem chegar deitada/invertida no PC, trocar para .left e
-        // ajustar as intrinsics abaixo - e o primeiro ponto a conferir.
+        // sensor landscape 1920x1440 -> retrato -> escala -> JPEG.
+        // .right assume a orientacao padrao com o aparelho em pe; se chegar
+        // deitada no PC, trocar por .left e ajustar as intrinsics abaixo.
         var img = CIImage(cvPixelBuffer: frame.capturedImage).oriented(.right)
-        img = img.transformed(by: CGAffineTransform(scaleX: escala, y: escala))
-        guard let jpeg = ctx.jpegRepresentation(
-                of: img, colorSpace: CGColorSpaceCreateDeviceRGB(),
-                options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.8])
-        else { ocupado = false; return }
+        img = img.transformed(by: CGAffineTransform(scaleX: escalaRGB, y: escalaRGB))
+        guard let jpeg = jpegDe(img) else { ocupado = false; return }
 
-        // --- intrinsics: do sensor landscape pro JPEG retrato ------------
-        // rotacao 90 graus horaria troca os eixos: fx<->fy, cx' = H - cy,
-        // cy' = cx (H = altura landscape, 1440); depois escala tudo
+        // intrinsics: rotacao 90 CW troca eixos (fx<->fy, cx' = H - cy,
+        // cy' = cx, H = 1440), depois escala
         let K = frame.camera.intrinsics
-        let s = Float(escala)
+        let s = Float(escalaRGB)
         let fx = K.columns.1.y * s
         let fy = K.columns.0.x * s
         let cx = (1440.0 - K.columns.2.y) * s
         let cy = K.columns.2.x * s
 
-        // --- depth e confianca: girar pra retrato e comprimir ------------
-        guard let (depth, dw, dh) = Servidor.girarFloat32(sd.depthMap) else { ocupado = false; return }
+        guard let (depth, dw, dh) = Servidor.girarFloat32(sd.depthMap)
+        else { ocupado = false; return }
         let conf = sd.confidenceMap.flatMap { Servidor.girarUInt8($0) }
-        let depthZ = Servidor.deflate(depth)
-        let confZ = conf.map { Servidor.deflate($0.0) } ?? Data()
 
-        let cab: [String: Any] = [
-            "t": frame.timestamp,
-            "fx": fx, "fy": fy, "cx": cx, "cy": cy,
-            "w": Int(1440 * escala), "h": Int(1920 * escala),
-            "dw": dw, "dh": dh,
+        var extras: [String: Any] = [:]
+        // pose da camera: com isto o PC sabe onde a camera esta no mundo do
+        // ARKit - o tripe pode ate ser reposicionado sem recalibrar (a
+        // integracao disso no rastreador vem depois; mandar e barato)
+        let m = frame.camera.transform
+        extras["campose"] = [m.columns.0, m.columns.1, m.columns.2, m.columns.3]
+            .flatMap { [ $0.x, $0.y, $0.z, $0.w ] }
+
+        // corpo 2D do Neural Engine: jointLandmarks vem normalizado (0..1)
+        // no buffer LANDSCAPE do sensor; girar junto com a imagem:
+        // retrato_x = 1 - y, retrato_y = x, depois pro espaco do JPEG
+        if let corpo = frame.detectedBody {
+            let w = Float(1440.0 * escalaRGB)
+            let h = Float(1920.0 * escalaRGB)
+            var kp: [[Float]] = []
+            let pontos = corpo.skeleton.jointLandmarks
+            for i in 0..<pontos.count {
+                let p = pontos[i]
+                if p.x.isNaN || p.y.isNaN {
+                    kp.append([-1, -1, 0])
+                } else {
+                    kp.append([(1.0 - Float(p.y)) * w, Float(p.x) * h, 1])
+                }
+            }
+            extras["kp2d"] = kp
+        }
+
+        empacotar(jpeg: jpeg, depth: depth, conf: conf?.0,
+                  t: frame.timestamp, fx: fx, fy: fy, cx: cx, cy: cy,
+                  w: Int(1440 * escalaRGB), h: Int(1920 * escalaRGB),
+                  dw: dw, dh: dh, extras: extras)
+    }
+
+    // ---- caminho comum (usado tambem pelo motor AVFoundation) ------------
+    func jpegDe(_ img: CIImage) -> Data? {
+        return ctx.jpegRepresentation(
+            of: img, colorSpace: CGColorSpaceCreateDeviceRGB(),
+            options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.8])
+    }
+
+    func empacotar(jpeg: Data, depth: Data, conf: Data?,
+                   t: Double, fx: Float, fy: Float, cx: Float, cy: Float,
+                   w: Int, h: Int, dw: Int, dh: Int,
+                   extras: [String: Any]) {
+        let depthZ = Servidor.deflate(depth)
+        let confZ = conf.map { Servidor.deflate($0) } ?? Data()
+
+        var cab: [String: Any] = [
+            "v": 2, "caps": caps,
+            "t": t, "fx": fx, "fy": fy, "cx": cx, "cy": cy,
+            "w": w, "h": h, "dw": dw, "dh": dh,
             "njpeg": jpeg.count, "ndepth": depthZ.count, "nconf": confZ.count,
         ]
-        guard let json = try? JSONSerialization.data(withJSONObject: cab) else { ocupado = false; return }
+        for (k, v) in extras { cab[k] = v }
+        guard let json = try? JSONSerialization.data(withJSONObject: cab)
+        else { ocupado = false; return }
 
         var pacote = Data("FBT1".utf8)
         var n = UInt32(json.count).littleEndian
@@ -102,8 +150,15 @@ final class Servidor {
         })
     }
 
-    // gira um CVPixelBuffer Float32 (landscape W x H) 90 graus horario e
-    // devolve (dados retrato, largura nova, altura nova)
+    // marca ocupado por fora (motor AVF chama antes de serializar)
+    func tentarReservar() -> Bool {
+        if conexao == nil || ocupado { return false }
+        ocupado = true
+        return true
+    }
+    func liberar() { ocupado = false }
+
+    // gira um CVPixelBuffer Float32 (landscape W x H) 90 graus horario
     static func girarFloat32(_ pb: CVPixelBuffer) -> (Data, Int, Int)? {
         CVPixelBufferLockBaseAddress(pb, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
@@ -113,8 +168,6 @@ final class Servidor {
         let passo = CVPixelBufferGetBytesPerRow(pb) / MemoryLayout<Float32>.size
         let src = base.assumingMemoryBound(to: Float32.self)
         var out = [Float32](repeating: 0, count: w * h)
-        // (x,y) landscape -> retrato CW: x' = h-1-y, y' = x; retrato tem
-        // largura h e altura w
         for y in 0..<h {
             for x in 0..<w {
                 out[x * h + (h - 1 - y)] = src[y * passo + x]
@@ -150,9 +203,6 @@ final class Servidor {
                 src.bindMemory(to: UInt8.self).baseAddress!, dados.count,
                 nil, COMPRESSION_ZLIB)
         }
-        // se nao coube comprimido (nao acontece com depth real), manda cru
-        // com marcador impossivel? Nao: devolve o proprio deflate ou o dado
-        // sem compressao nunca - o cabecalho ja diz o tamanho exato enviado.
         return n > 0 ? Data(dst[0..<n]) : dados
     }
 
