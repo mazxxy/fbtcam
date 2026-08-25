@@ -28,7 +28,7 @@ jobs:
           name: FBTCam-ipa
           path: FBTCam.ipa
       - name: release com download direto
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/master'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
