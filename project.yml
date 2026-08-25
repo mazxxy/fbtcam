@@ -1,0 +1,23 @@
+name: FBTCam
+options:
+  bundleIdPrefix: com.mazxy
+targets:
+  FBTCam:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources: [App]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mazxy.fbtcam
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.0"
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: FBTCam
+        NSCameraUsageDescription: "Captura RGB e LiDAR para o rastreamento de corpo no PC"
+        NSLocalNetworkUsageDescription: "Envia os quadros para o PC pelo cabo/rede local"
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIRequiredDeviceCapabilities: [arkit]

@@ -1,0 +1,37 @@
+# Compila o IPA num runner macOS do GitHub (nao existe Xcode no Windows).
+# O IPA sai SEM assinatura - quem assina e o Sideloadly na instalacao, com o
+# Apple ID gratuito (validade de 7 dias, reinstalar toda semana).
+name: build-ipa
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: gerar projeto Xcode
+        run: |
+          brew install xcodegen
+          xcodegen
+      - name: compilar sem assinatura
+        run: |
+          xcodebuild -project FBTCam.xcodeproj -scheme FBTCam \
+            -configuration Release -sdk iphoneos -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+      - name: empacotar IPA
+        run: |
+          mkdir Payload
+          cp -r build/Build/Products/Release-iphoneos/FBTCam.app Payload/
+          zip -r FBTCam.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FBTCam-ipa
+          path: FBTCam.ipa
+      - name: release com download direto
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" FBTCam.ipa \
+            -t "FBTCam build ${{ github.run_number }}" \
+            -n "IPA sem assinatura. Instalar com Sideloadly + Apple ID (validade 7 dias)."
