@@ -3,6 +3,8 @@
 # Apple ID gratuito (validade de 7 dias, reinstalar toda semana).
 name: build-ipa
 on: [push, workflow_dispatch]
+permissions:
+  contents: write        # o passo de release cria tags e sobe o IPA
 jobs:
   build:
     runs-on: macos-15
