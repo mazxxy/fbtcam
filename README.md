@@ -20,11 +20,26 @@ FBT no PC. Substitui o caminho "profundidade como cor por WiFi" (degrau de
 3. No PC: `rastrear.py --enviar --ver --fbtcam` (tenta 172.20.10.1, o IP
    padrao do iPhone no tether; `--ip X.X.X.X` para outro).
 
+## Switches (v2)
+
+Cada recurso tem um toggle na tela do app; o header anuncia `caps` e o PC
+se adapta sozinho:
+
+| switch | o que faz |
+|---|---|
+| Corpo 2D | 17 juntas 2D do Neural Engine (`.bodyDetection`) por quadro |
+| 60 fps | formato de video de 60 fps, se o aparelho tiver |
+| Profundidade suavizada | `smoothedSceneDepth` (menos ruido, mais atraso - pra medir a troca) |
+| RGB 720x960 | JPEG maior (padrao: 540x720) |
+| Motor AVFoundation | depth 320x240 edge-aware da Apple; sem pose/corpo2d/confianca |
+
+A pose da camera do ARKit (`campose`, matriz 4x4) vai sempre no motor ARKit.
+
 ## Protocolo (por quadro)
 
 `"FBT1" | u32 LE tam_json | json | jpeg | depth deflate | conf deflate`
 
-- json: `{t, fx, fy, cx, cy, w, h, dw, dh, njpeg, ndepth, nconf}`
+- json: `{v, caps, t, fx, fy, cx, cy, w, h, dw, dh, njpeg, ndepth, nconf, kp2d?, campose?}`
 - depth: float32 LE retrato `dw x dh` (LiDAR nativo), deflate CRU:
   `zlib.decompress(dados, -15)` no python
 - conf: uint8 0..2 (2 = alta)
