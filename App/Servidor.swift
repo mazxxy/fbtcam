@@ -8,6 +8,13 @@
 // adapta sozinho. Campos opcionais por quadro: kp2d (17 juntas 2D no espaco
 // do JPEG, se Corpo 2D ligado) e campose (matriz 4x4 do ARKit, coluna a
 // coluna, sempre que o motor for ARKit).
+//
+// Correcoes da revisao v3:
+//   - enderecos(): ifa_addr pode ser nil (interface sem IP, ex. pdp_ip) e
+//     desembrulhar isso crashava o app na primeira tela. Agora pula.
+//   - deflate: se a compressao nao coubesse, mandava o dado CRU sem avisar
+//     e o PC quebraria no zlib. Agora pula o quadro; buffer com folga real.
+//   - dimensoes do sensor lidas do buffer, nao fixas.
 
 import ARKit
 import Network
@@ -24,8 +31,8 @@ final class Servidor {
     var enviados = 0
     var estadoConexao = "esperando o PC conectar (porta 8123)"
     var caps: [String: Any] = [:]
-    // 540/1440 ou 720/1440; o sensor e 1920x1440 landscape
-    var escalaRGB: CGFloat = 540.0 / 1440.0
+    // largura do JPEG retrato enviado (540 ou 720); a altura segue o aspecto
+    var larguraAlvo: CGFloat = 540
 
     func iniciar() {
         let l = try? NWListener(using: .tcp, on: 8123)
@@ -58,20 +65,27 @@ final class Servidor {
         else { return }
         ocupado = true
 
-        // sensor landscape 1920x1440 -> retrato -> escala -> JPEG.
+        // dimensoes REAIS do sensor neste formato (60 fps pode mudar)
+        let W = CGFloat(CVPixelBufferGetWidth(frame.capturedImage))    // landscape
+        let H = CGFloat(CVPixelBufferGetHeight(frame.capturedImage))
+        let escala = larguraAlvo / H
+        let wOut = Int((H * escala).rounded())
+        let hOut = Int((W * escala).rounded())
+
+        // sensor landscape -> retrato -> escala -> JPEG.
         // .right assume a orientacao padrao com o aparelho em pe; se chegar
         // deitada no PC, trocar por .left e ajustar as intrinsics abaixo.
         var img = CIImage(cvPixelBuffer: frame.capturedImage).oriented(.right)
-        img = img.transformed(by: CGAffineTransform(scaleX: escalaRGB, y: escalaRGB))
+        img = img.transformed(by: CGAffineTransform(scaleX: escala, y: escala))
         guard let jpeg = jpegDe(img) else { ocupado = false; return }
 
         // intrinsics: rotacao 90 CW troca eixos (fx<->fy, cx' = H - cy,
-        // cy' = cx, H = 1440), depois escala
+        // cy' = cx), depois escala
         let K = frame.camera.intrinsics
-        let s = Float(escalaRGB)
+        let s = Float(escala)
         let fx = K.columns.1.y * s
         let fy = K.columns.0.x * s
-        let cx = (1440.0 - K.columns.2.y) * s
+        let cx = (Float(H) - K.columns.2.y) * s
         let cy = K.columns.2.x * s
 
         guard let (depth, dw, dh) = Servidor.girarFloat32(sd.depthMap)
@@ -79,27 +93,20 @@ final class Servidor {
         let conf = sd.confidenceMap.flatMap { Servidor.girarUInt8($0) }
 
         var extras: [String: Any] = [:]
-        // pose da camera: com isto o PC sabe onde a camera esta no mundo do
-        // ARKit - o tripe pode ate ser reposicionado sem recalibrar (a
-        // integracao disso no rastreador vem depois; mandar e barato)
         let m = frame.camera.transform
         extras["campose"] = [m.columns.0, m.columns.1, m.columns.2, m.columns.3]
             .flatMap { [ $0.x, $0.y, $0.z, $0.w ] }
 
-        // corpo 2D do Neural Engine: jointLandmarks vem normalizado (0..1)
-        // no buffer LANDSCAPE do sensor; girar junto com a imagem:
-        // retrato_x = 1 - y, retrato_y = x, depois pro espaco do JPEG
+        // corpo 2D: jointLandmarks vem normalizado (0..1) no buffer
+        // LANDSCAPE; girar junto com a imagem: x' = 1 - y, y' = x
         if let corpo = frame.detectedBody {
-            let w = Float(1440.0 * escalaRGB)
-            let h = Float(1920.0 * escalaRGB)
             var kp: [[Float]] = []
-            let pontos = corpo.skeleton.jointLandmarks
-            for i in 0..<pontos.count {
-                let p = pontos[i]
+            for p in corpo.skeleton.jointLandmarks {
                 if p.x.isNaN || p.y.isNaN {
                     kp.append([-1, -1, 0])
                 } else {
-                    kp.append([(1.0 - Float(p.y)) * w, Float(p.x) * h, 1])
+                    kp.append([(1.0 - Float(p.y)) * Float(wOut),
+                               Float(p.x) * Float(hOut), 1])
                 }
             }
             extras["kp2d"] = kp
@@ -107,8 +114,7 @@ final class Servidor {
 
         empacotar(jpeg: jpeg, depth: depth, conf: conf?.0,
                   t: frame.timestamp, fx: fx, fy: fy, cx: cx, cy: cy,
-                  w: Int(1440 * escalaRGB), h: Int(1920 * escalaRGB),
-                  dw: dw, dh: dh, extras: extras)
+                  w: wOut, h: hOut, dw: dw, dh: dh, extras: extras)
     }
 
     // ---- caminho comum (usado tambem pelo motor AVFoundation) ------------
@@ -122,8 +128,12 @@ final class Servidor {
                    t: Double, fx: Float, fy: Float, cx: Float, cy: Float,
                    w: Int, h: Int, dw: Int, dh: Int,
                    extras: [String: Any]) {
-        let depthZ = Servidor.deflate(depth)
-        let confZ = conf.map { Servidor.deflate($0) } ?? Data()
+        guard let depthZ = Servidor.deflate(depth) else { ocupado = false; return }
+        var confZ = Data()
+        if let c = conf {
+            guard let z = Servidor.deflate(c) else { ocupado = false; return }
+            confZ = z
+        }
 
         var cab: [String: Any] = [
             "v": 2, "caps": caps,
@@ -150,7 +160,6 @@ final class Servidor {
         })
     }
 
-    // marca ocupado por fora (motor AVF chama antes de serializar)
     func tentarReservar() -> Bool {
         if conexao == nil || ocupado { return false }
         ocupado = true
@@ -193,9 +202,12 @@ final class Servidor {
         return (Data(out), h, w)
     }
 
-    // deflate CRU (sem header zlib): no PC, zlib.decompress(dados, -15)
-    static func deflate(_ dados: Data) -> Data {
-        let capacidade = dados.count + 512
+    // deflate CRU (sem header zlib): no PC, zlib.decompress(dados, -15).
+    // nil = nao coube (dado incompressivel); quem chama PULA o quadro em
+    // vez de mandar cru - dado cru com cabecalho de comprimido derrubaria
+    // o decoder do PC.
+    static func deflate(_ dados: Data) -> Data? {
+        let capacidade = dados.count + dados.count / 8 + 4096
         var dst = [UInt8](repeating: 0, count: capacidade)
         let n = dados.withUnsafeBytes { (src: UnsafeRawBufferPointer) -> Int in
             compression_encode_buffer(
@@ -203,7 +215,7 @@ final class Servidor {
                 src.bindMemory(to: UInt8.self).baseAddress!, dados.count,
                 nil, COMPRESSION_ZLIB)
         }
-        return n > 0 ? Data(dst[0..<n]) : dados
+        return n > 0 ? Data(dst[0..<n]) : nil
     }
 
     func enderecos() -> String {
@@ -212,11 +224,13 @@ final class Servidor {
         guard getifaddrs(&ifaddr) == 0, let primeiro = ifaddr else { return "sem rede" }
         defer { freeifaddrs(ifaddr) }
         for ptr in sequence(first: primeiro, next: { $0.pointee.ifa_next }) {
-            let sa = ptr.pointee.ifa_addr.pointee
+            // interface sem endereco (ex. celular sem IP) tem ifa_addr nil
+            guard let addrPtr = ptr.pointee.ifa_addr else { continue }
+            let sa = addrPtr.pointee
             guard sa.sa_family == UInt8(AF_INET) else { continue }
             let nome = String(cString: ptr.pointee.ifa_name)
             if nome == "lo0" { continue }
-            var addr = ptr.pointee.ifa_addr.pointee
+            var addr = sa
             var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             if getnameinfo(&addr, socklen_t(sa.sa_len), &host, socklen_t(host.count),
                            nil, 0, NI_NUMERICHOST) == 0 {
