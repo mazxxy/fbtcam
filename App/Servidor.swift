@@ -52,6 +52,7 @@ final class Servidor {
                 if case .cancelled = st { self.derrubar() }
             }
             c.start(queue: self.fila)
+            self.receberAcks(c)
         }
         l?.start(queue: fila)
         escuta = l
@@ -141,7 +142,7 @@ final class Servidor {
         }
 
         var cab: [String: Any] = [
-            "v": 2, "caps": caps,
+            "v": 3, "caps": caps, "dtype": "f16", "ack": true,
             "t": t, "fx": fx, "fy": fy, "cx": cx, "cy": cy,
             "w": w, "h": h, "dw": dw, "dh": dh,
             "njpeg": jpeg.count, "ndepth": depthZ.count, "nconf": confZ.count,
@@ -158,11 +159,33 @@ final class Servidor {
         pacote.append(depthZ)
         pacote.append(confZ)
 
+        seq += 1
+        let minhaSeq = seq
         conexao?.send(content: pacote, completion: .contentProcessed { [weak self] erro in
             guard let self = self else { return }
-            self.ocupado = false
-            if erro == nil { self.enviados += 1 } else { self.derrubar() }
+            if erro != nil { self.derrubar(); return }
+            self.enviados += 1
+            // ACK: o proximo quadro so sai quando o PC disser que consumiu
+            // este (1 byte). Um quadro em voo, fila zero dos dois lados - a
+            // 60 fps sem isso eram ~100 Mbps no WiFi com o PC consumindo
+            // metade, e a diferenca virava fila e atraso. Se o PC for antigo
+            // e nao mandar ack, o fallback de 250 ms libera sozinho.
+            self.fila.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
+                guard let self = self, self.seq == minhaSeq, self.ocupado else { return }
+                self.ocupado = false
+            }
         })
+    }
+
+    private var seq = 0
+
+    // laco de recepcao: cada byte que chega do PC e um ack
+    private func receberAcks(_ c: NWConnection) {
+        c.receive(minimumIncompleteLength: 1, maximumLength: 64) { [weak self] dados, _, fim, erro in
+            guard let self = self else { return }
+            if dados != nil { self.ocupado = false }
+            if erro == nil && !fim { self.receberAcks(c) }
+        }
     }
 
     func tentarReservar() -> Bool {
@@ -181,10 +204,12 @@ final class Servidor {
         let h = CVPixelBufferGetHeight(pb)
         let passo = CVPixelBufferGetBytesPerRow(pb) / MemoryLayout<Float32>.size
         let src = base.assumingMemoryBound(to: Float32.self)
-        var out = [Float32](repeating: 0, count: w * h)
+        // float16: metade dos bytes no WiFi. Resolucao a 2 m e ~2 mm, a 1 m
+        // ~1 mm - abaixo do ruido do LiDAR (5-10 mm). O PC le "dtype":"f16".
+        var out = [Float16](repeating: 0, count: w * h)
         for y in 0..<h {
             for x in 0..<w {
-                out[x * h + (h - 1 - y)] = src[y * passo + x]
+                out[x * h + (h - 1 - y)] = Float16(src[y * passo + x])
             }
         }
         return (out.withUnsafeBufferPointer { Data(buffer: $0) }, h, w)
