@@ -42,9 +42,14 @@ final class Servidor {
             self.conexao = c
             self.ocupado = false
             self.estadoConexao = "PC conectado"
-            c.stateUpdateHandler = { [weak self] st in
-                if case .failed = st { self?.derrubar() }
-                if case .cancelled = st { self?.derrubar() }
+            // so a conexao ATUAL pode derrubar o estado: ao cancelar a
+            // antiga, o handler dela disparava e zerava a nova - medido no
+            // primeiro teste real como 4 reconexoes seguidas antes de
+            // estabilizar (cada scan de porta do PC deixava uma conexao morta)
+            c.stateUpdateHandler = { [weak self, weak c] st in
+                guard let self = self, let c = c, c === self.conexao else { return }
+                if case .failed = st { self.derrubar() }
+                if case .cancelled = st { self.derrubar() }
             }
             c.start(queue: self.fila)
         }
