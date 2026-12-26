@@ -27,6 +27,9 @@ final class Rastreador: NSObject, ObservableObject, ARSessionDelegate {
     private var seq: UInt32 = 0
     private var tempos: [Double] = []
     private var aquece = 0
+    private var vez: UInt32 = 0                 // muda quando a camera recomeca: o PC zera o que sabia
+    private var semPes = 0
+    private var pula = false
     private var contou = 0, desde = CACurrentMediaTime(), fps = 0.0
     private let ctxPrevia = CIContext(options: [.cacheIntermediates: false])
     private var ultimaPrevia = 0.0
@@ -53,6 +56,7 @@ final class Rastreador: NSObject, ObservableObject, ARSessionDelegate {
         if let f = ARWorldTrackingConfiguration.supportedVideoFormats.first(where: { $0.framesPerSecond == 60 }) { c.videoFormat = f }
         sessao.delegate = self
         sessao.delegateQueue = filaAR
+        filaPose.async { self.vez = (self.vez + 1) & 127; self.caixa = nil }
         sessao.run(c, options: [.resetTracking, .removeExistingAnchors])
         // menos borrao no chute: no maximo 1/120 s de exposicao, o resto no automatico
         if let d = ARWorldTrackingConfiguration.configurableCaptureDeviceForPrimaryCamera, (try? d.lockForConfiguration()) != nil {
@@ -80,6 +84,8 @@ final class Rastreador: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     private func quadro(_ f: ARFrame) {
+        // quente demais mesmo no modelo menor: um quadro sim, outro nao
+        if ProcessInfo.processInfo.thermalState == .critical { pula.toggle(); if pula { return } }
         seq &+= 1
         let s = seq, t = f.timestamp, pb = f.capturedImage
         let W = CGFloat(CVPixelBufferGetWidth(pb)), H = CGFloat(CVPixelBufferGetHeight(pb))   // deitado
@@ -99,6 +105,8 @@ final class Rastreador: NSObject, ObservableObject, ARSessionDelegate {
         guard let p = try? redes[qual].roda(pb, c) else { return }
         let ms = (CACurrentMediaTime() - ini) * 1000
         caixa = p.proxima()
+        semPes = min(max(p.conf(15), p.conf(24)), max(p.conf(16), p.conf(25))) < 0.35 ? semPes + 1 : 0
+        if semPes >= 90 { semPes = 0; if let n = procura(pb, H, W) { caixa = n } }        // de tempo em tempo procura a pessoa do zero
         escolhe(ms)
         let K = f.camera.intrinsics, m = f.camera.transform
         let calor = UInt32(ProcessInfo.processInfo.thermalState.rawValue)
@@ -108,7 +116,7 @@ final class Rastreador: NSObject, ObservableObject, ARSessionDelegate {
             seq: s, t: t, agora: CACurrentMediaTime(),
             K: [K.columns.1.y, K.columns.0.x, Float(H) - K.columns.2.y, K.columns.2.x], tam: [Float(H), Float(W)],
             pose: [m.columns.0, m.columns.1, m.columns.2, m.columns.3].flatMap { [$0.x, $0.y, $0.z, $0.w] },
-            ms: Float(ms), estado: calor | normal << 8 | UInt32(redes[qual].altura) << 16, p: p)])
+            ms: Float(ms), estado: calor | normal << 8 | vez << 9 | UInt32(redes[qual].altura) << 16, p: p)])
         publica(f, p, H, W)
     }
 
@@ -168,7 +176,7 @@ final class Rastreador: NSObject, ObservableObject, ARSessionDelegate {
             if let c = ctxPrevia.createCGImage(i, from: i.extent) { ui = UIImage(cgImage: c) }
         }
         let pes = p.map { min(max($0.conf(15), $0.conf(24)), max($0.conf(16), $0.conf(25))) } ?? 0
-        let t = p == nil ? "Entre na frente da câmera" : pes < 0.4 ? "Não vejo seus pés. Afaste um pouco" : rede.ligado ? "Rastreando" : "Abra o FBT no PC"
+        let t = p == nil ? "Entre na frente da câmera" : pes < 0.4 ? "Não vejo seus pés. Afaste um pouco" : !rede.erro.isEmpty ? rede.erro : rede.ligado ? "Rastreando" : "Abra o FBT no PC"
         let d = String(format: "%.0f por segundo, %@, %.0f ms\n%@", fps, redes[qual].nome, tempos.last ?? 0,
                        rede.ligado ? "PC " + rede.pc : "Endereço deste iPhone: " + Rastreador.ip())
         DispatchQueue.main.async { [self] in

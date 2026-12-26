@@ -9,6 +9,7 @@ final class Rede {
     private let trava = NSLock()
     private var alvo: sockaddr_in?
     private var visto = 0.0
+    private(set) var erro = ""
     var aoFalar: ((String) -> Void)?
     static let porta: UInt16 = 8124
 
@@ -29,8 +30,9 @@ final class Rede {
         var a = sockaddr_in()
         a.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         a.sin_family = sa_family_t(AF_INET); a.sin_port = Rede.porta.bigEndian; a.sin_addr.s_addr = INADDR_ANY
-        _ = withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        let r = withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
             bind(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+        if r != 0 { erro = "A rede não abriu. Feche e abra o app" }
         Thread.detachNewThread { [weak self] in self?.escuta() }
     }
 
@@ -59,8 +61,11 @@ final class Rede {
             trava.lock(); let a = alvo; trava.unlock()
             guard var a = a else { return }
             for d in ds {
-                _ = d.withUnsafeBytes { p in withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                let r = d.withUnsafeBytes { p in withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                     sendto(s, p.baseAddress, d.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } } }
+                if r >= 0 { erro = "" } else if errno == EPERM || errno == EHOSTUNREACH || errno == ENETDOWN {
+                    erro = "Ligue o FBTCam em Ajustes, Privacidade, Rede Local"
+                }
             }
         }
     }

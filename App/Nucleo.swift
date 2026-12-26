@@ -25,6 +25,13 @@ struct Pontos {
             y0 = min(y0, xyc[3 * j + 1]); y1 = max(y1, xyc[3 * j + 1])
         }
         if n < 6 { return nil }
+        // pes sumiram: abre a caixa para o lado das pernas, senao ela encolhe e eles nunca voltam
+        if max(conf(15), conf(24)) < 0.35 || max(conf(16), conf(25)) < 0.35, max(conf(11), conf(12)) > 0.3, max(conf(5), conf(6)) > 0.3 {
+            let hx = (xyc[33] + xyc[36]) / 2, hy = (xyc[34] + xyc[37]) / 2          // meio do quadril
+            let dx = hx - (xyc[15] + xyc[18]) / 2, dy = hy - (xyc[16] + xyc[19]) / 2  // ombros -> quadril
+            let px = hx + 1.9 * dx, py = hy + 1.9 * dy, folga = 0.3 * hypotf(dx, dy)
+            x0 = min(x0, px - folga); x1 = max(x1, px + folga); y0 = min(y0, py); y1 = max(y1, py)
+        }
         return Caixa(cx: CGFloat(x0 + x1) / 2, cy: CGFloat(y0 + y1) / 2,
                      w: max(CGFloat(x1 - x0), 160), h: max(CGFloat(y1 - y0), 260))
     }
