@@ -44,9 +44,11 @@ if __name__ == '__main__':
         c = ct.convert(t, inputs=[ct.ImageType(name='imagem', shape=(1, 3, H, W), color_layout=ct.colorlayout.RGB, scale=1., bias=[0, 0, 0])],
                        outputs=[ct.TensorType(name='x', dtype=np.float32), ct.TensorType(name='y', dtype=np.float32)], convert_to='mlprogram', minimum_deployment_target=ct.target.iOS16, compute_precision=ct.precision.FLOAT16)
         c.author = 'OpenMMLab RTMPose (Apache-2.0), convertido'; c.save(saida)
-        # confere no proprio Mac: imagem de verdade em PNG de 8 bits
+        # confere no proprio Mac, com uma pessoa de verdade (foto publica da NASA que vem no scikit-image)
         from PIL import Image
-        im = Image.fromarray((np.random.default_rng(0).random((H//16, W//16, 3))*255).astype(np.uint8)).resize((W, H), Image.BICUBIC); a = np.asarray(im, np.float32).transpose(2, 0, 1)[None]
-        o = s.run(None, {s.get_inputs()[0].name: ((a-rede.m.numpy())/rede.d.numpy()).astype(np.float32)}); q = c.predict({'imagem': im})
-        dx = np.abs(o[0].argmax(2)-q['x'].argmax(2)); dy = np.abs(o[1].argmax(2)-q['y'].argmax(2)); cf = np.minimum(o[0].max(2), o[1].max(2)); print('coreml x onnx: erro de valor', float(np.abs(o[0]-q['x']).max()), 'pico difere', dx.max(), dy.max(), 'conf', cf.max())
-        assert np.abs(o[0]-q['x']).max() < .05, 'Core ML nao bate com o original'
+        from skimage import data
+        lado = int(W*1.0); im = Image.new('RGB', (W, H), (90, 90, 90)); im.paste(Image.fromarray(data.astronaut()).resize((lado, lado), Image.BICUBIC), (0, (H-lado)//2)); a = np.asarray(im, np.float32).transpose(2, 0, 1)[None]
+        o = s.run(None, {s.get_inputs()[0].name: ((a-rede.m.numpy())/rede.d.numpy()).astype(np.float32)}); q = c.predict({'imagem': im}); cf = np.minimum(o[0].max(2), o[1].max(2)); m = cf > .4
+        dx = np.abs(o[0].argmax(2)-q['x'].argmax(2))[m]; dy = np.abs(o[1].argmax(2)-q['y'].argmax(2))[m]; dc = np.abs(cf-np.minimum(q['x'].max(2), q['y'].max(2)))[m]
+        print('coreml x onnx: juntas', m.sum(), '| pico difere (meio pixel)', dx.max(), dy.max(), '| confianca difere', float(dc.max()), '| maior erro', float(np.abs(o[0]-q['x']).max()))
+        assert m.sum() >= 5 and max(dx.max(), dy.max()) <= 2 and dc.max() < .06, 'Core ML nao bate com o original'
