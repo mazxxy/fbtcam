@@ -1,0 +1,67 @@
+// UDP puro: o PC manda "FBT2" tipo 10 a cada meio segundo; o app responde o eco
+// (que acerta os relogios) e passa a mandar os quadros para aquele endereco.
+import Foundation
+import QuartzCore
+
+final class Rede {
+    private var s: Int32 = -1
+    private let fila = DispatchQueue(label: "fbt.rede", qos: .userInteractive)
+    private let trava = NSLock()
+    private var alvo: sockaddr_in?
+    private var visto = 0.0
+    var aoFalar: ((String) -> Void)?
+    static let porta: UInt16 = 8124
+
+    var ligado: Bool { trava.lock(); defer { trava.unlock() }; return alvo != nil && CACurrentMediaTime() - visto < 3 }
+    var pc: String {
+        trava.lock(); defer { trava.unlock() }
+        guard var a = alvo?.sin_addr else { return "" }
+        var b = [CChar](repeating: 0, count: 32); inet_ntop(AF_INET, &a, &b, 32); return String(cString: b)
+    }
+
+    func inicia() {
+        s = socket(AF_INET, SOCK_DGRAM, 0)
+        var um: Int32 = 1
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &um, 4)
+        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &um, 4)
+        var tipo: Int32 = 0xB8          // prioridade de voz/video no WiFi (DSCP EF)
+        setsockopt(s, IPPROTO_IP, IP_TOS, &tipo, 4)
+        var a = sockaddr_in()
+        a.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        a.sin_family = sa_family_t(AF_INET); a.sin_port = Rede.porta.bigEndian; a.sin_addr.s_addr = INADDR_ANY
+        _ = withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            bind(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+        Thread.detachNewThread { [weak self] in self?.escuta() }
+    }
+
+    private func escuta() {
+        var b = [UInt8](repeating: 0, count: 2048)
+        while true {
+            var de = sockaddr_in(); var n = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let k = withUnsafeMutablePointer(to: &de) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                recvfrom(s, &b, 2048, 0, $0, &n) } }
+            if k < 0 { usleep(20000); continue }
+            guard k >= 20, b[0] == 70, b[1] == 66, b[2] == 84, b[3] == 50 else { continue }
+            let agora = CACurrentMediaTime()
+            trava.lock(); alvo = de; visto = agora; trava.unlock()
+            if b[4] == 10, k >= 28 {                       // ping: devolve o relogio do PC e o meu
+                var tpc = 0.0
+                withUnsafeMutableBytes(of: &tpc) { d in for i in 0..<8 { d[i] = b[20 + i] } }
+                var q = Pacote(.eco, seq: 0, t: agora); q.poe(tpc); manda([q.d])
+            } else if b[4] == 11, let t = String(bytes: b[20..<k], encoding: .utf8) {
+                DispatchQueue.main.async { self.aoFalar?(t) }
+            }
+        }
+    }
+
+    func manda(_ ds: [Data]) {
+        fila.async { [self] in
+            trava.lock(); let a = alvo; trava.unlock()
+            guard var a = a else { return }
+            for d in ds {
+                _ = d.withUnsafeBytes { p in withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    sendto(s, p.baseAddress, d.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } } }
+            }
+        }
+    }
+}

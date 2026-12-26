@@ -1,0 +1,52 @@
+"""RTMPose Halpe26 (OpenMMLab, Apache-2.0) -> Core ML. python converte.py <end2end.onnx> <H> <W> <saida.mlpackage>
+Entrada do modelo final: imagem RGB HxW. A normalizacao vai dentro."""
+import sys
+import numpy as np, onnx, torch
+from onnx2torch import convert
+
+
+class ComNorma(torch.nn.Module):
+    def __init__(s, rede):
+        super().__init__(); s.rede = rede
+        s.register_buffer('m', torch.tensor([123.675, 116.28, 103.53]).view(1, 3, 1, 1)); s.register_buffer('d', torch.tensor([58.395, 57.12, 57.375]).view(1, 3, 1, 1))
+
+    def forward(s, x): return s.rede((x-s.m)/s.d)
+
+
+def carrega(onnx_, H, W):
+    m = onnx.load(onnx_)
+    for e in list(m.graph.input)+list(m.graph.output): e.type.tensor_type.shape.dim[0].dim_value = 1
+    d = m.graph.input[0].type.tensor_type.shape.dim; d[2].dim_value, d[3].dim_value = H, W
+    # grafo todo fixo: limite que faltava no Clip e forma do Reshape
+    from onnx import numpy_helper as nh
+    m.graph.initializer.append(nh.from_array(np.array(3e38, np.float32), 'sem_max'))
+    for n in m.graph.node:
+        if n.op_type == 'Clip' and len(n.input) == 3 and n.input[2] == '': n.input[2] = 'sem_max'
+        if n.op_type == 'Reshape':
+            m.graph.initializer.append(nh.from_array(np.array([1, 26, -1], np.int64), 'forma')); n.input[1] = 'forma'
+    vivos = set(o.name for o in m.graph.output); guarda = []
+    for n in reversed(m.graph.node):
+        if any(o in vivos for o in n.output): guarda.append(n); vivos.update(n.input)
+    del m.graph.node[:]; m.graph.node.extend(reversed(guarda))
+    return ComNorma(convert(m)).eval()
+
+
+if __name__ == '__main__':
+    onnx_, H, W, saida = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+    rede = carrega(onnx_, H, W); x = torch.rand(1, 3, H, W)*255
+    with torch.no_grad(): t = torch.jit.trace(rede, x)
+    import onnxruntime as ort
+    s = ort.InferenceSession(onnx_, providers=['CPUExecutionProvider']); n = (x.numpy()-rede.m.numpy())/rede.d.numpy(); o = s.run(None, {s.get_inputs()[0].name: n.astype(np.float32)})
+    with torch.no_grad(): p = [a.numpy() for a in t(x)]
+    print('torch x onnx', [float(np.abs(a-b).max()) for a, b in zip(o, p)], [a.shape for a in p])
+    if saida != '-':
+        import coremltools as ct
+        c = ct.convert(t, inputs=[ct.ImageType(name='imagem', shape=(1, 3, H, W), color_layout=ct.colorlayout.RGB, scale=1., bias=[0, 0, 0])],
+                       outputs=[ct.TensorType(name='x', dtype=np.float32), ct.TensorType(name='y', dtype=np.float32)], convert_to='mlprogram', minimum_deployment_target=ct.target.iOS16, compute_precision=ct.precision.FLOAT16)
+        c.author = 'OpenMMLab RTMPose (Apache-2.0), convertido'; c.save(saida)
+        # confere no proprio Mac: imagem de verdade em PNG de 8 bits
+        from PIL import Image
+        im = Image.fromarray((np.random.default_rng(0).random((H//16, W//16, 3))*255).astype(np.uint8)).resize((W, H), Image.BICUBIC); a = np.asarray(im, np.float32).transpose(2, 0, 1)[None]
+        o = s.run(None, {s.get_inputs()[0].name: ((a-rede.m.numpy())/rede.d.numpy()).astype(np.float32)}); q = c.predict({'imagem': im})
+        dx = np.abs(o[0].argmax(2)-q['x'].argmax(2)); dy = np.abs(o[1].argmax(2)-q['y'].argmax(2)); cf = np.minimum(o[0].max(2), o[1].max(2)); print('coreml x onnx: erro de valor', float(np.abs(o[0]-q['x']).max()), 'pico difere', dx.max(), dy.max(), 'conf', cf.max())
+        assert np.abs(o[0]-q['x']).max() < .05, 'Core ML nao bate com o original'

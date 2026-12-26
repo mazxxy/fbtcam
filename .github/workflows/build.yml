@@ -1,30 +1,69 @@
-# Compila o IPA num runner macOS do GitHub (nao existe Xcode no Windows).
-# O IPA sai SEM assinatura - quem assina e o Sideloadly na instalacao, com o
-# Apple ID gratuito (validade de 7 dias, reinstalar toda semana).
+# Compila o IPA num Mac do GitHub. Sai SEM assinatura: quem assina e o Sideloadly,
+# com o Apple ID gratuito (vale 7 dias).
 name: build-ipa
 on: [push, workflow_dispatch]
 permissions:
-  contents: write        # o passo de release cria tags e sobe o IPA
+  contents: write
 jobs:
   build:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - name: modelos (cache)
+        id: modelos
+        uses: actions/cache@v4
+        with:
+          path: |
+            App/Modelos
+            onnx
+          key: modelos-${{ hashFiles('ferramentas/converte.py') }}
+      - name: pacotes
+        run: pip install "numpy<2" "torch==2.5.0" "coremltools==8.3.0" "onnx==1.17.0" onnx2torch onnxruntime pillow scikit-image
+      - name: converter a rede de pose
+        if: steps.modelos.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p App/Modelos onnx
+          B=https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk
+          curl -sSLo a.zip $B/rtmpose-m_simcc-body7_pt-body7-halpe26_700e-256x192-4d3e73dd_20230605.zip
+          curl -sSLo b.zip $B/rtmpose-m_simcc-body7_pt-body7-halpe26_700e-384x288-89e6428b_20230605.zip
+          echo "55b81170e236040b59fc792ad0a8315301ac4c079a3bdb1095d838aad3088d18  a.zip" | shasum -a 256 -c
+          echo "cfc24220053eae5a654319661bd04acd62d9e4ab960673e0c955f45c40bfaadd  b.zip" | shasum -a 256 -c
+          unzip -p a.zip '*end2end.onnx' > onnx/256.onnx
+          unzip -p b.zip '*end2end.onnx' > onnx/384.onnx
+          python ferramentas/converte.py onnx/256.onnx 256 192 App/Modelos/pose256.mlpackage
+          python ferramentas/converte.py onnx/384.onnx 384 288 App/Modelos/pose384.mlpackage
+      - name: o codigo do app acha as mesmas juntas que o original
+        run: |
+          mkdir -p prova_
+          swiftc -O -parse-as-library App/Nucleo.swift ferramentas/prova.swift -o prova_/prova
+          for m in "256 192" "384 288"; do set -- $m
+            xcrun coremlcompiler compile App/Modelos/pose$1.mlpackage prova_
+            C=$(python ferramentas/confere.py prepara onnx/$1.onnx $1 $2 prova_)
+            ./prova_/prova prova_/pose$1.mlmodelc $2 $1 prova_/deitada.png $C prova_/saida
+            python ferramentas/confere.py confere onnx/$1.onnx $1 $2 prova_
+          done
+          rm -rf prova_
       - name: gerar projeto Xcode
         run: |
           brew install xcodegen
           xcodegen
       - name: compilar sem assinatura
         run: |
+          set -o pipefail
           xcodebuild -project FBTCam.xcodeproj -scheme FBTCam \
             -configuration Release -sdk iphoneos -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            build
+            build | grep -E "error|warning: unused|BUILD|\.swift:" || (echo falhou; exit 1)
       - name: empacotar IPA
         run: |
           mkdir Payload
           cp -r build/Build/Products/Release-iphoneos/FBTCam.app Payload/
-          zip -r FBTCam.ipa Payload
+          ls -la Payload/FBTCam.app
+          test -d Payload/FBTCam.app/pose384.mlmodelc
+          test -d Payload/FBTCam.app/pose256.mlmodelc
+          zip -qr FBTCam.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
           name: FBTCam-ipa

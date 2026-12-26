@@ -26,7 +26,8 @@ import ARKit
 
 @main
 struct FBTCamApp: App {
-    var body: some Scene { WindowGroup { TelaPrincipal() } }
+    @AppStorage("modoAntigo") private var antigo = false     // Ajustes > FBTCam: volta ao envio de imagem
+    var body: some Scene { WindowGroup { if antigo { TelaPrincipal() } else { TelaRastreio() } } }
 }
 
 struct Config: Equatable {

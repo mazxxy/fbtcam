@@ -1,0 +1,8 @@
+App/Modelos/
+onnx/
+prova_/
+__pycache__/
+build/
+*.xcodeproj/
+Payload/
+*.ipa
