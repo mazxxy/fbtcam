@@ -63,7 +63,8 @@ final class RedePose {
 
     /// quadro do sensor (deitado) -> pontos em pixels da imagem EM PE
     /// lado .right: sensor deitado do iPhone. .up: imagem que ja vem em pe (webcam do Mac)
-    func roda(_ sensor: CVPixelBuffer, _ c: Caixa, lado: CGImagePropertyOrientation = .right) throws -> Pontos {
+    /// espelho: olha a imagem virada e desvira o resultado (os erros sao outros: a media com a olhada normal treme menos)
+    func roda(_ sensor: CVPixelBuffer, _ c: Caixa, lado: CGImagePropertyOrientation = .right, espelho: Bool = false) throws -> Pontos {
         let alturaEmPe = CGFloat(lado == .right ? CVPixelBufferGetWidth(sensor) : CVPixelBufferGetHeight(sensor))
         let razao = CGFloat(largura) / CGFloat(altura)
         let w = max(c.w, c.h * razao) * 1.25
@@ -71,7 +72,7 @@ final class RedePose {
         let L = CGFloat(largura), A = CGFloat(altura)
         // Core Image tem y para cima
         let m = CGAffineTransform(translationX: -c.cx, y: -(alturaEmPe - c.cy))
-            .concatenating(CGAffineTransform(scaleX: 1 / e, y: 1 / e))
+            .concatenating(CGAffineTransform(scaleX: (espelho ? -1 : 1) / e, y: 1 / e))
             .concatenating(CGAffineTransform(translationX: L / 2, y: A / 2))
         let img = CIImage(cvPixelBuffer: sensor).oriented(lado)
             .transformed(by: m, highQualityDownsample: true)
@@ -86,14 +87,17 @@ final class RedePose {
         guard let x = r.featureValue(for: "x")?.multiArrayValue,
               let y = r.featureValue(for: "y")?.multiArrayValue else { throw Falha.saida }
         var p = Pontos()
-        for j in 0..<26 {
-            let (px, vx) = RedePose.pico(x, j), (py, vy) = RedePose.pico(y, j)
-            p.xyc[3 * j] = Float((CGFloat(px) / 2 - L / 2) * e + c.cx)
+        for i in 0..<26 {
+            let (px, vx) = RedePose.pico(x, i), (py, vy) = RedePose.pico(y, i), j = espelho ? RedePose.outro[i] : i, dx = (CGFloat(px) / 2 - L / 2) * e
+            p.xyc[3 * j] = Float(espelho ? c.cx - dx - e : c.cx + dx)
             p.xyc[3 * j + 1] = Float((CGFloat(py) / 2 - A / 2) * e + c.cy)
             p.xyc[3 * j + 2] = min(vx, vy)
         }
         return p
     }
+
+    /// cada junta e a do outro lado do corpo
+    static let outro = [0, 2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11, 14, 13, 16, 15, 17, 18, 19, 21, 20, 23, 22, 25, 24]
 
     /// maior valor da linha j, com casa decimal pela parabola dos vizinhos
     static func pico(_ m: MLMultiArray, _ j: Int) -> (Float, Float) {
