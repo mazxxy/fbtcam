@@ -47,6 +47,8 @@ final class Rede {
                 recvfrom(s, &b, 2048, 0, $0, &n) } }
             if k < 0 { usleep(20000); continue }
             guard k >= 20, b[0] == 70, b[1] == 66, b[2] == 84, b[3] == 50 else { continue }
+            // o PC procura o iPhone (1) e o Mac (2) ao mesmo tempo: so responde a quem procura por este aparelho
+            if b[4] == 10, b[7] != 0, (b[7] == 2) != (marca != nil) { continue }
             let agora = CACurrentMediaTime()
             trava.lock(); alvo = de; visto = agora; trava.unlock()
             if b[4] == 10, k >= 28 {                       // ping: devolve o relogio do PC e o meu

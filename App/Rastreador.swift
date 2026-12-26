@@ -214,12 +214,15 @@ final class Rastreador: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     private func procura(_ pb: CVPixelBuffer, _ larg: CGFloat, _ alt: CGFloat) -> Caixa? {
         let r = VNDetectHumanRectanglesRequest(); r.upperBodyOnly = false
         try? VNImageRequestHandler(cvPixelBuffer: pb, orientation: .right).perform([r])
-        // com mais gente na sala, segue quem estava sendo seguido; so depois de 10 s sem ninguem escolhe a maior pessoa
-        func nota(_ b: CGRect) -> CGFloat {
-            guard let u = ultimaCaixa, CACurrentMediaTime() - vistaEm < 10 else { return b.height }
-            return -hypot(b.midX * larg - u.cx, (1 - b.midY) * alt - u.cy)
+        // com mais gente na sala, segue quem estava sendo seguido: por 6 s so aceita alguem do mesmo tamanho e perto de onde
+        // ele sumiu (quanto mais tempo, mais longe pode ter andado). depois disso escolhe a maior pessoa
+        let dt = CACurrentMediaTime() - vistaEm
+        func nota(_ b: CGRect) -> CGFloat? {
+            guard let u = ultimaCaixa, dt < 6 else { return b.height }
+            let d = hypot(b.midX * larg - u.cx, (1 - b.midY) * alt - u.cy) / u.h, e = b.height * alt / u.h
+            return d < 0.4 + 0.35 * CGFloat(dt) && e > 0.45 && e < 2.2 ? -d : nil
         }
-        guard let b = r.results?.map({ $0.boundingBox }).max(by: { nota($0) < nota($1) }) else { return nil }
+        guard let b = (r.results ?? []).compactMap({ x in nota(x.boundingBox).map { (x.boundingBox, $0) } }).max(by: { $0.1 < $1.1 })?.0 else { return nil }
         return Caixa(cx: b.midX * larg, cy: (1 - b.midY) * alt, w: b.width * larg, h: b.height * alt)
     }
 
