@@ -147,11 +147,15 @@ enum Empacota {
     /// total: largura do mapa inteiro em pe (0 = 192, o do ARKit)
     static func prof(seq: UInt32, t: Double, x0: Int, y0: Int, passo: Int, w: Int, h: Int, total: Int = 0, zip: Data) -> [Data] {
         let tam = 1300, n = (zip.count + tam - 1) / tam
-        return (0..<n).map { i in
+        var soma = Data(count: tam)            // o xor de todos: se um pedaco se perder no wifi, o PC refaz
+        zip.withUnsafeBytes { (z: UnsafeRawBufferPointer) in soma.withUnsafeMutableBytes { (s: UnsafeMutableRawBufferPointer) in
+            for i in 0..<z.count { s[i % tam] ^= z[i] }
+        } }
+        return (0...n).map { i in
             var q = Pacote(.prof, seq: seq, t: t, parte: i, partes: n)
             for v in [x0, y0, passo, w, h, total] { q.poe(UInt16(v)) }
             q.poe(UInt32(zip.count))
-            q.d.append(zip.subdata(in: i * tam ..< min((i + 1) * tam, zip.count)))
+            q.d.append(i == n ? soma : zip.subdata(in: i * tam ..< min((i + 1) * tam, zip.count)))
             return q.d
         }
     }
