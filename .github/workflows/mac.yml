@@ -2,7 +2,7 @@
 name: modelo-mac
 on:
   push:
-    paths: [".github/workflows/mac.yml"]
+    paths: [".github/workflows/mac.yml", "ferramentas/converte.py"]
 jobs:
   converte:
     runs-on: macos-15
