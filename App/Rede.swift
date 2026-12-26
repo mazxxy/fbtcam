@@ -14,6 +14,7 @@ final class Rede {
     private func anota(_ t: String) { trava.lock(); falha = t; trava.unlock() }
     var aoFalar: ((String) -> Void)?
     static let porta: UInt16 = 8124
+    var marca: UInt8?                 // o Mac se apresenta com uma letra a mais no eco
 
     var ligado: Bool { trava.lock(); defer { trava.unlock() }; return alvo != nil && CACurrentMediaTime() - visto < 3 }
     var pc: String {
@@ -51,7 +52,7 @@ final class Rede {
             if b[4] == 10, k >= 28 {                       // ping: devolve o relogio do PC e o meu
                 var tpc = 0.0
                 withUnsafeMutableBytes(of: &tpc) { d in for i in 0..<8 { d[i] = b[20 + i] } }
-                var q = Pacote(.eco, seq: 0, t: agora); q.poe(tpc); manda([q.d])
+                var q = Pacote(.eco, seq: 0, t: agora); q.poe(tpc); if let m = marca { q.poe(m) }; manda([q.d])
             } else if b[4] == 11, let t = String(bytes: b[20..<k], encoding: .utf8) {
                 DispatchQueue.main.async { self.aoFalar?(t) }
             }

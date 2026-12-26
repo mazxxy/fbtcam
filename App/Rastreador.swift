@@ -1,10 +1,52 @@
-// ARKit -> rede de pose no Neural Engine -> UDP. Nenhuma imagem sai do telefone.
-import ARKit
+// Camera do LiDAR direto do AVFoundation -> rede de pose no Neural Engine -> UDP. Nenhuma imagem sai do telefone.
+// O ARKit entregava cada imagem 61 ms depois de vista; assim chega em 23 ms (medido neste aparelho, 1920x1440 a 60).
+// Em troca nao ha posicao da camera: o telefone fica parado, e a inclinacao vem da gravidade.
 import AVFoundation
+import CoreMotion
 import SwiftUI
 import Vision
 
-final class Rastreador: NSObject, ObservableObject, ARSessionDelegate {
+/// inclinacao do telefone. so muda quando ele e mexido
+final class Prumo {
+    private let mm = CMMotionManager(), trava = NSLock()
+    private var cima = SIMD3<Double>(0, 1, 0), giro = 0.0, calmo = 0, ref: Double?, mexendo = false, comecou = false, cimaRef = SIMD3<Double>(0, 1, 0)
+    var aoMudar: (() -> Void)?          // foi tirado do lugar
+    func liga() {
+        mm.deviceMotionUpdateInterval = 0.01
+        let f = OperationQueue(); f.maxConcurrentOperationCount = 1
+        mm.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: f) { [weak self] m, _ in if let m = m { self?.passo(m) } }
+    }
+    private func passo(_ m: CMDeviceMotion) {
+        let w = m.rotationRate, r = sqrt(w.x * w.x + w.y * w.y + w.z * w.z), c = simd_normalize(SIMD3(-m.gravity.x, -m.gravity.y, -m.gravity.z))
+        trava.lock(); defer { trava.unlock() }
+        if !comecou { cima = c; cimaRef = c; comecou = true }
+        if r > 0.15 { mexendo = true; calmo = 0 } else { calmo += 1 }
+        if mexendo, calmo > 60 {                                 // parou: quanto girou em volta da vertical desde a ultima calma
+            mexendo = false
+            if let ref = ref {
+                let y = Prumo.rumo(m) - ref; giro += atan2(sin(y), cos(y))
+                if acos(min(1, simd_dot(c, cimaRef))) > 0.14 || abs(atan2(sin(y), cos(y))) > 0.14 { DispatchQueue.main.async { self.aoMudar?() } }
+            }
+            cima = c; cimaRef = c
+        }
+        if !mexendo, calmo > 20 { cima = simd_normalize(cima + 0.004 * (c - cima)); if calmo % 100 == 0 { ref = Prumo.rumo(m) } }
+    }
+    /// para onde o lado direito do telefone aponta, visto de cima (o yaw do iOS nao serve com ele em pe)
+    static func rumo(_ m: CMDeviceMotion) -> Double { let r = m.attitude.rotationMatrix; return atan2(r.m12, r.m11) }
+    /// matriz 4x4 por colunas, no mesmo formato do ARKit: eixos da camera (sensor deitado) no mundo de Y para cima
+    func pose() -> ([Float], Bool) {
+        trava.lock(); let u = cima, g = giro, firme = comecou && !mexendo; trava.unlock()
+        var x = SIMD3<Double>(1, 0, 0) - u * u.x; x = simd_normalize(x); let z = simd_cross(x, u)      // eixos do mundo vistos do telefone
+        func m(_ v: SIMD3<Double>) -> [Float] {                  // telefone -> mundo, com o giro acumulado
+            let a = simd_dot(x, v), b = simd_dot(u, v), c = simd_dot(z, v); return [Float(cos(g) * a + sin(g) * c), Float(b), Float(-sin(g) * a + cos(g) * c), 0]
+        }
+        return (m(SIMD3(0, -1, 0)) + m(SIMD3(1, 0, 0)) + m(SIMD3(0, 0, 1)) + [0, 0, 0, 1], firme)
+    }
+}
+
+struct Foto { let pb: CVPixelBuffer; let t: Double; let K: matrix_float3x3; let seq: UInt32 }
+
+final class Rastreador: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDepthDataOutputDelegate {
     @Published var frase = "Abrindo a câmera"
     @Published var detalhe = ""
     @Published var previa: UIImage?
@@ -13,8 +55,12 @@ final class Rastreador: NSObject, ObservableObject, ARSessionDelegate {
     @Published var apagada = false
 
     let rede = Rede()
-    private let sessao = ARSession()
-    private let filaAR = DispatchQueue(label: "fbt.ar", qos: .userInteractive)
+    private let sessao = AVCaptureSession()
+    private let prumo = Prumo()
+    private let filaCam = DispatchQueue(label: "fbt.cam", qos: .userInteractive)
+    private var numeros: [(Double, UInt32)] = []           // quando cada quadro foi visto: o LiDAR chega depois e procura o seu
+    private var comProf: Set<UInt32> = []
+    private var ultimaCena = -9.0
     private let filaPose = DispatchQueue(label: "fbt.pose", qos: .userInteractive)
     private let filaProf = DispatchQueue(label: "fbt.prof", qos: .userInitiated)
     private let voz = AVSpeechSynthesizer()
@@ -22,14 +68,15 @@ final class Rastreador: NSObject, ObservableObject, ARSessionDelegate {
     private var qual = 0
     private let trava = NSLock()
     private var ocupado = false
-    private var pendente: ARFrame?
-    private var caixa: Caixa?
+    private var pendente: Foto?
+    private var caixa: Caixa? { didSet { if let c = caixa { ultimaCaixa = c; vistaEm = CACurrentMediaTime() } } }
+    private var ultimaCaixa: Caixa?, vistaEm = 0.0
     private var seq: UInt32 = 0
     private var tempos: [Double] = []
     private var aquece = 0
     private var vez = UInt32.random(in: 0..<128)                 // muda quando a camera recomeca: o PC zera o que sabia
     private var semPes = 0
-    private var pula = false
+    private var ultimaProf: UInt32 = 0
     private var contou = 0, desde = CACurrentMediaTime(), fps = 0.0
     private let ctxPrevia = CIContext(options: [.cacheIntermediates: false])
     private var ultimaPrevia = 0.0
@@ -50,32 +97,77 @@ final class Rastreador: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func liga() {
-        guard ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) else { frase = "Este aparelho não tem LiDAR"; return }
-        let c = ARWorldTrackingConfiguration()
-        c.frameSemantics = .sceneDepth
-        if let f = ARWorldTrackingConfiguration.supportedVideoFormats.first(where: { $0.framesPerSecond == 60 }) { c.videoFormat = f }
-        sessao.delegate = self
-        sessao.delegateQueue = filaAR
-        filaPose.async { self.vez = (self.vez + 1) & 127; self.caixa = nil }
-        sessao.run(c, options: [.resetTracking, .removeExistingAnchors])
-        // menos borrao no chute: no maximo 1/120 s de exposicao, o resto no automatico
-        if let d = ARWorldTrackingConfiguration.configurableCaptureDeviceForPrimaryCamera, (try? d.lockForConfiguration()) != nil {
-            d.activeMaxExposureDuration = CMTime(value: 1, timescale: 120); d.unlockForConfiguration()
-        }
-        frase = "Fique inteiro na imagem"
+        AVCaptureDevice.requestAccess(for: .video) { ok in self.filaCam.async { ok ? self.abre() : self.diz("Libere a câmera em Ajustes, FBTCam") } }
     }
+    private func diz(_ t: String) { DispatchQueue.main.async { self.frase = t } }
 
-    func desliga() { sessao.pause() }
+    private func abre() {
+        guard let d = AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back) else { return diz("Este aparelho não tem LiDAR") }
+        func tam(_ f: AVCaptureDevice.Format) -> CMVideoDimensions { CMVideoFormatDescriptionGetDimensions(f.formatDescription) }
+        // 4:3 a 60 por segundo com LiDAR; juntando pixels (binado) entra mais luz, e a rede nao usa mais que isso
+        let bons = d.formats.filter { f in let t = tam(f)
+            return t.width * 3 == t.height * 4 && t.width <= 1920 && !f.supportedDepthDataFormats.isEmpty && f.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= 60 }
+                && CMFormatDescriptionGetMediaSubType(f.formatDescription) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange }
+        guard let f = bons.max(by: { (tam($0).width, $0.isVideoBinned ? 1 : 0) < (tam($1).width, $1.isVideoBinned ? 1 : 0) }), let e = try? AVCaptureDeviceInput(device: d) else { return diz("A câmera não abriu") }
+        sessao.beginConfiguration(); sessao.sessionPreset = .inputPriority
+        sessao.addInput(e)
+        let v = AVCaptureVideoDataOutput(), p = AVCaptureDepthDataOutput()
+        v.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
+        v.alwaysDiscardsLateVideoFrames = true; v.setSampleBufferDelegate(self, queue: filaCam); sessao.addOutput(v)
+        p.isFilteringEnabled = false                             // com filtro ele inventa profundidade nos buracos
+        p.alwaysDiscardsLateDepthData = true; p.setDelegate(self, callbackQueue: filaProf); sessao.addOutput(p)
+        if let c = v.connection(with: .video) {
+            if c.isCameraIntrinsicMatrixDeliverySupported { c.isCameraIntrinsicMatrixDeliveryEnabled = true }
+            if c.isVideoStabilizationSupported { c.preferredVideoStabilizationMode = .off }
+        }
+        sessao.commitConfiguration()
+        if (try? d.lockForConfiguration()) != nil {
+            d.activeFormat = f
+            let u = CMTime(value: 1, timescale: 60); d.activeVideoMinFrameDuration = u; d.activeVideoMaxFrameDuration = u
+            if let q = f.supportedDepthDataFormats.max(by: { CMVideoFormatDescriptionGetDimensions($0.formatDescription).width < CMVideoFormatDescriptionGetDimensions($1.formatDescription).width }) { d.activeDepthDataFormat = q }
+            d.activeMaxExposureDuration = CMTime(value: 1, timescale: 120)      // menos borrao no chute
+            if d.isAutoFocusRangeRestrictionSupported { d.autoFocusRangeRestriction = .far }
+            if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus }
+            d.unlockForConfiguration()
+        }
+        prumo.aoMudar = { [weak self] in self?.filaPose.async { self?.recomeca() } }
+        prumo.liga(); filaPose.async { self.recomeca() }
+        NotificationCenter.default.addObserver(forName: .AVCaptureSessionRuntimeError, object: sessao, queue: nil) { [weak self] _ in self?.filaCam.asyncAfter(deadline: .now() + 1) { self?.sessao.startRunning() } }
+        sessao.startRunning(); diz("Fique inteiro na imagem")
+    }
+    private func recomeca() { vez = (vez + 1) & 127; caixa = nil }
 
     // sempre o quadro mais novo: se a rede esta ocupada, guarda so um e joga fora o anterior
-    func session(_ session: ARSession, didUpdate frame: ARFrame) {
-        trava.lock()
-        if ocupado { pendente = frame; trava.unlock(); return }
+    func captureOutput(_ o: AVCaptureOutput, didOutput sb: CMSampleBuffer, from c: AVCaptureConnection) {
+        guard let pb = CMSampleBufferGetImageBuffer(sb) else { return }
+        var K = matrix_float3x3(0)
+        if let d = CMGetAttachment(sb, key: kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix, attachmentModeOut: nil) as? Data, d.count >= 48 { K = d.withUnsafeBytes { $0.loadUnaligned(as: matrix_float3x3.self) } }
+        else { let W = Float(CVPixelBufferGetWidth(pb)), f = W / 2 / tanf(67.8 * .pi / 360); K = matrix_float3x3(columns: (SIMD3(f, 0, 0), SIMD3(0, f, 0), SIMD3(W / 2, Float(CVPixelBufferGetHeight(pb)) / 2, 1))) }
+        let t = CMSampleBufferGetPresentationTimeStamp(sb).seconds
+        trava.lock(); seq &+= 1; let f = Foto(pb: pb, t: t, K: K, seq: seq)
+        numeros.append((t, seq)); if numeros.count > 12 { numeros.removeFirst() }
+        if ocupado { pendente = f; trava.unlock(); return }
         ocupado = true; trava.unlock()
-        filaPose.async { self.trata(frame) }
+        filaPose.async { self.trata(f) }
     }
 
-    private func trata(_ f: ARFrame) {
+    // o LiDAR chega uns 8 ms depois da imagem e bem antes de a rede terminar: sai na frente da pose
+    func depthDataOutput(_ o: AVCaptureDepthDataOutput, didOutput x: AVDepthData, timestamp ts: CMTime, connection: AVCaptureConnection) {
+        let t = ts.seconds
+        trava.lock(); let n = numeros.min { abs($0.0 - t) < abs($1.0 - t) }, cx = caixaVista; trava.unlock()
+        guard rede.ligado, let n = n, abs(n.0 - t) < 0.004 else { return }
+        trava.lock(); ultimaProf = n.1; trava.unlock()
+        let m = x.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32).depthDataMap, toda = t - ultimaCena > 1 || cx == nil
+        let e = CGFloat(CVPixelBufferGetHeight(m)) / 1440 * escalaSensor
+        if let c = cx, let d = Rastreador.corta(m, seq: n.1, t: n.0, x: Int((c.cx - c.w * 0.75) * e), y: Int((c.cy - c.h * 0.62) * e), w: Int(c.w * 1.5 * e), h: Int(c.h * 1.24 * e), passo: 1) {
+            trava.lock(); comProf.insert(n.1); if comProf.count > 24 { comProf = [n.1] }; trava.unlock(); rede.manda(d)
+        }
+        if toda, let d = Rastreador.corta(m, seq: n.1, t: n.0, x: 0, y: 0, w: 9999, h: 9999, passo: 2) { ultimaCena = t; rede.manda(d) }
+    }
+    private var caixaVista: Caixa?                               // copia da caixa para a fila do LiDAR
+    private var escalaSensor: CGFloat = 1                         // 1440 / altura do sensor
+
+    private func trata(_ f: Foto) {
         autoreleasepool { quadro(f) }
         trava.lock(); let p = pendente; pendente = nil
         if p == nil { ocupado = false }
@@ -83,23 +175,13 @@ final class Rastreador: NSObject, ObservableObject, ARSessionDelegate {
         if let p = p { filaPose.async { self.trata(p) } }
     }
 
-    private func quadro(_ f: ARFrame) {
-        // quente demais mesmo no modelo menor: um quadro sim, outro nao
-        if ProcessInfo.processInfo.thermalState == .critical { pula.toggle(); if pula { return } }
-        seq &+= 1
-        let s = seq, t = f.timestamp, pb = f.capturedImage
+    private func quadro(_ f: Foto) {
+        // quente demais mesmo no modelo menor: um quadro sim, outro nao (ficam os que tem LiDAR)
+        if ProcessInfo.processInfo.thermalState == .critical { trava.lock(); let u = ultimaProf; trava.unlock(); if (f.seq &- u) % 2 == 1 { return } }
+        let s = f.seq, t = f.t, pb = f.pb
         let W = CGFloat(CVPixelBufferGetWidth(pb)), H = CGFloat(CVPixelBufferGetHeight(pb))   // deitado
-        // o LiDAR ja esta pronto: sai em paralelo, chega antes da pose
-        if let sd = f.sceneDepth, rede.ligado {
-            // so a pessoa, em resolucao cheia; uma vez por segundo a cena toda (o PC acha o chao nela)
-            let e = CGFloat(CVPixelBufferGetHeight(sd.depthMap)) / H, cx = caixa, toda = s % 60 == 1 || cx == nil
-            filaProf.async { [self] in
-                if let c = cx, let d = Rastreador.corta(sd, seq: s, t: t, x: Int((c.cx - c.w * 0.75) * e), y: Int((c.cy - c.h * 0.62) * e),
-                                                        w: Int(c.w * 1.5 * e), h: Int(c.h * 1.24 * e), passo: 1) { rede.manda(d) }
-                if toda, let d = Rastreador.corta(sd, seq: s, t: t, x: 0, y: 0, w: 9999, h: 9999, passo: 2) { rede.manda(d) }
-            }
-        }
         if caixa == nil { caixa = procura(pb, H, W) }
+        trava.lock(); caixaVista = caixa; escalaSensor = 1440 / H; trava.unlock()
         guard let c = caixa else { publica(f, nil, H, W); return }
         let ini = CACurrentMediaTime()
         guard let p = try? redes[qual].roda(pb, c) else { return }
@@ -108,15 +190,13 @@ final class Rastreador: NSObject, ObservableObject, ARSessionDelegate {
         semPes = min(max(p.conf(15), p.conf(24)), max(p.conf(16), p.conf(25))) < 0.35 ? semPes + 1 : 0
         if semPes >= 90 { semPes = 0; if let n = procura(pb, H, W) { caixa = n } }        // de tempo em tempo procura a pessoa do zero
         escolhe(ms)
-        let K = f.camera.intrinsics, m = f.camera.transform
-        let calor = UInt32(ProcessInfo.processInfo.thermalState.rawValue)
-        var normal: UInt32 = 0
-        if case .normal = f.camera.trackingState { normal = 1 }
+        let K = f.K, (m, normal) = prumo.pose()
+        trava.lock(); let mapa = comProf.contains(s); trava.unlock()
+        let calor = UInt32(ProcessInfo.processInfo.thermalState.rawValue) | (mapa ? 0 : 16)       // 16: este quadro vai sem LiDAR, nao espere
         rede.manda([Empacota.pose(
             seq: s, t: t, agora: CACurrentMediaTime(),
-            K: [K.columns.1.y, K.columns.0.x, Float(H) - K.columns.2.y, K.columns.2.x], tam: [Float(H), Float(W)],
-            pose: [m.columns.0, m.columns.1, m.columns.2, m.columns.3].flatMap { [$0.x, $0.y, $0.z, $0.w] },
-            ms: Float(ms), estado: calor | normal << 8 | vez << 9 | UInt32(redes[qual].altura) << 16, p: p)])
+            K: [K.columns.1.y, K.columns.0.x, Float(H) - K.columns.2.y, K.columns.2.x], tam: [Float(H), Float(W)], pose: m,
+            ms: Float(ms), estado: calor | (normal ? 1 : 0) << 8 | vez << 9 | UInt32(redes[qual].altura) << 16, p: p)])
         publica(f, p, H, W)
     }
 
@@ -127,43 +207,42 @@ final class Rastreador: NSObject, ObservableObject, ARSessionDelegate {
         tempos.append(ms)
         if tempos.count < 90 { return }
         let med = tempos.sorted()[tempos.count * 9 / 10]; tempos.removeAll()
-        if (med > 13 || ProcessInfo.processInfo.thermalState.rawValue >= 2), qual + 1 < redes.count { qual += 1 }
+        if (med > 15.5 || ProcessInfo.processInfo.thermalState.rawValue >= 2), qual + 1 < redes.count { qual += 1 }
     }
 
     /// acha a pessoa no comeco ou quando some
     private func procura(_ pb: CVPixelBuffer, _ larg: CGFloat, _ alt: CGFloat) -> Caixa? {
         let r = VNDetectHumanRectanglesRequest(); r.upperBodyOnly = false
         try? VNImageRequestHandler(cvPixelBuffer: pb, orientation: .right).perform([r])
-        guard let b = r.results?.max(by: { $0.boundingBox.height < $1.boundingBox.height })?.boundingBox else { return nil }
+        // com mais gente na sala, segue quem estava sendo seguido; so depois de 10 s sem ninguem escolhe a maior pessoa
+        func nota(_ b: CGRect) -> CGFloat {
+            guard let u = ultimaCaixa, CACurrentMediaTime() - vistaEm < 10 else { return b.height }
+            return -hypot(b.midX * larg - u.cx, (1 - b.midY) * alt - u.cy)
+        }
+        guard let b = r.results?.map({ $0.boundingBox }).max(by: { nota($0) < nota($1) }) else { return nil }
         return Caixa(cx: b.midX * larg, cy: (1 - b.midY) * alt, w: b.width * larg, h: b.height * alt)
     }
 
-    /// 256x192 deitado, metros -> pedaco em pe, milimetros (de 4 em 4), sem os pixels de baixa confianca
-    static func corta(_ sd: ARDepthData, seq: UInt32, t: Double, x: Int, y: Int, w: Int, h: Int, passo n: Int) -> [Data]? {
-        let pb = sd.depthMap, W = CVPixelBufferGetWidth(pb), H = CVPixelBufferGetHeight(pb)
+    /// mapa deitado, metros -> pedaco em pe, milimetros (de 4 em 4). sem dado = 0
+    static func corta(_ pb: CVPixelBuffer, seq: UInt32, t: Double, x: Int, y: Int, w: Int, h: Int, passo n: Int) -> [Data]? {
+        let W = CVPixelBufferGetWidth(pb), H = CVPixelBufferGetHeight(pb)
         CVPixelBufferLockBaseAddress(pb, .readOnly); defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
         guard let b = CVPixelBufferGetBaseAddress(pb) else { return nil }
         let linha = CVPixelBufferGetBytesPerRow(pb) / 4, z = b.assumingMemoryBound(to: Float32.self)
-        var cb: UnsafePointer<UInt8>?, cl = 0
-        if let c = sd.confidenceMap {
-            CVPixelBufferLockBaseAddress(c, .readOnly); cl = CVPixelBufferGetBytesPerRow(c)
-            cb = CVPixelBufferGetBaseAddress(c).map { UnsafePointer($0.assumingMemoryBound(to: UInt8.self)) }
-        }
-        defer { if let c = sd.confidenceMap { CVPixelBufferUnlockBaseAddress(c, .readOnly) } }
         let x0 = min(max(x, 0), H - 8), y0 = min(max(y, 0), W - 8)
         let lw = (min(x + w, H) - x0) / n, lh = (min(y + h, W) - y0) / n
         if lw < 4 || lh < 4 { return nil }
         var o = [UInt16](repeating: 0, count: lw * lh)
         for r in 0..<lh { for c in 0..<lw {
             let sx = y0 + n * r, sy = H - 1 - (x0 + n * c), v = z[sy * linha + sx]
-            if v > 0, v < 6, cb.map({ $0[sy * cl + sx] > 0 }) ?? true { o[r * lw + c] = UInt16(v * 250 + 0.5) * 4 }
+            if v > 0.2, v < 6 { o[r * lw + c] = UInt16(v * 250 + 0.5) * 4 }
         } }
         let bruto = o.withUnsafeBufferPointer { Data(buffer: $0) }
         guard let zip = try? (bruto as NSData).compressed(using: .zlib) as Data else { return nil }
-        return Empacota.prof(seq: seq, t: t, x0: x0, y0: y0, passo: n, w: lw, h: lh, zip: zip)
+        return Empacota.prof(seq: seq, t: t, x0: x0, y0: y0, passo: n, w: lw, h: lh, total: H, zip: zip)
     }
 
-    private func publica(_ f: ARFrame, _ p: Pontos?, _ larg: CGFloat, _ alt: CGFloat) {
+    private func publica(_ f: Foto, _ p: Pontos?, _ larg: CGFloat, _ alt: CGFloat) {
         contou += 1
         let agora = CACurrentMediaTime()
         if agora - desde > 1 { fps = Double(contou) / (agora - desde); contou = 0; desde = agora }
@@ -172,7 +251,7 @@ final class Rastreador: NSObject, ObservableObject, ARSessionDelegate {
         var ui: UIImage?
         if !apagada {
             let e = 360 / larg
-            let i = CIImage(cvPixelBuffer: f.capturedImage).oriented(.right).transformed(by: .init(scaleX: e, y: e))
+            let i = CIImage(cvPixelBuffer: f.pb).oriented(.right).transformed(by: .init(scaleX: e, y: e))
             if let c = ctxPrevia.createCGImage(i, from: i.extent) { ui = UIImage(cgImage: c) }
         }
         let pes = p.map { min(max($0.conf(15), $0.conf(24)), max($0.conf(16), $0.conf(25))) } ?? 0
@@ -191,11 +270,6 @@ final class Rastreador: NSObject, ObservableObject, ARSessionDelegate {
         try? AVAudioSession.sharedInstance().setCategory(.playback, options: .mixWithOthers)
         voz.stopSpeaking(at: .immediate); voz.speak(u)
     }
-
-    func session(_ session: ARSession, didFailWithError error: Error) {
-        DispatchQueue.main.async { self.frase = "A câmera parou: \(error.localizedDescription)" }
-    }
-    func sessionInterruptionEnded(_ session: ARSession) { DispatchQueue.main.async { self.liga() } }
 
     static func ip() -> String {
         var l: UnsafeMutablePointer<ifaddrs>?, r = "sem Wi-Fi"

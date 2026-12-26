@@ -62,8 +62,9 @@ final class RedePose {
     }
 
     /// quadro do sensor (deitado) -> pontos em pixels da imagem EM PE
-    func roda(_ sensor: CVPixelBuffer, _ c: Caixa) throws -> Pontos {
-        let alturaEmPe = CGFloat(CVPixelBufferGetWidth(sensor))
+    /// lado .right: sensor deitado do iPhone. .up: imagem que ja vem em pe (webcam do Mac)
+    func roda(_ sensor: CVPixelBuffer, _ c: Caixa, lado: CGImagePropertyOrientation = .right) throws -> Pontos {
+        let alturaEmPe = CGFloat(lado == .right ? CVPixelBufferGetWidth(sensor) : CVPixelBufferGetHeight(sensor))
         let razao = CGFloat(largura) / CGFloat(altura)
         let w = max(c.w, c.h * razao) * 1.25
         let e = w / CGFloat(largura)            // pixels da imagem por pixel da rede
@@ -72,7 +73,7 @@ final class RedePose {
         let m = CGAffineTransform(translationX: -c.cx, y: -(alturaEmPe - c.cy))
             .concatenating(CGAffineTransform(scaleX: 1 / e, y: 1 / e))
             .concatenating(CGAffineTransform(translationX: L / 2, y: A / 2))
-        let img = CIImage(cvPixelBuffer: sensor).oriented(.right)
+        let img = CIImage(cvPixelBuffer: sensor).oriented(lado)
             .transformed(by: m, highQualityDownsample: true)
         var pbo: CVPixelBuffer?
         CVPixelBufferPoolCreatePixelBuffer(nil, pool!, &pbo)
@@ -143,11 +144,12 @@ enum Empacota {
 
     /// pedaco do mapa (milimetros, u16, comprimido) cortado para caber em datagramas.
     /// x0, y0: canto no mapa inteiro em pe (192x256); passo: 1 = resolucao cheia, 2 = um pixel sim, outro nao
-    static func prof(seq: UInt32, t: Double, x0: Int, y0: Int, passo: Int, w: Int, h: Int, zip: Data) -> [Data] {
+    /// total: largura do mapa inteiro em pe (0 = 192, o do ARKit)
+    static func prof(seq: UInt32, t: Double, x0: Int, y0: Int, passo: Int, w: Int, h: Int, total: Int = 0, zip: Data) -> [Data] {
         let tam = 1300, n = (zip.count + tam - 1) / tam
         return (0..<n).map { i in
             var q = Pacote(.prof, seq: seq, t: t, parte: i, partes: n)
-            for v in [x0, y0, passo, w, h, 0] { q.poe(UInt16(v)) }
+            for v in [x0, y0, passo, w, h, total] { q.poe(UInt16(v)) }
             q.poe(UInt32(zip.count))
             q.d.append(zip.subdata(in: i * tam ..< min((i + 1) * tam, zip.count)))
             return q.d
