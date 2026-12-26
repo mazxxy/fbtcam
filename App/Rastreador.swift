@@ -26,6 +26,7 @@ final class Rastreador: NSObject, ObservableObject, ARSessionDelegate {
     private var caixa: Caixa?
     private var seq: UInt32 = 0
     private var tempos: [Double] = []
+    private var aquece = 0
     private var contou = 0, desde = CACurrentMediaTime(), fps = 0.0
     private let ctxPrevia = CIContext(options: [.cacheIntermediates: false])
     private var ultimaPrevia = 0.0
@@ -84,8 +85,12 @@ final class Rastreador: NSObject, ObservableObject, ARSessionDelegate {
         let W = CGFloat(CVPixelBufferGetWidth(pb)), H = CGFloat(CVPixelBufferGetHeight(pb))   // deitado
         // o LiDAR ja esta pronto: sai em paralelo, chega antes da pose
         if let sd = f.sceneDepth, rede.ligado {
+            // so a pessoa, em resolucao cheia; uma vez por segundo a cena toda (o PC acha o chao nela)
+            let e = CGFloat(CVPixelBufferGetHeight(sd.depthMap)) / H, cx = caixa, toda = s % 60 == 1 || cx == nil
             filaProf.async { [self] in
-                if let z = Rastreador.reduz(sd) { rede.manda(Empacota.prof(seq: s, t: t, w: z.1, h: z.2, zip: z.0)) }
+                if let c = cx, let d = Rastreador.corta(sd, seq: s, t: t, x: Int((c.cx - c.w * 0.75) * e), y: Int((c.cy - c.h * 0.62) * e),
+                                                        w: Int(c.w * 1.5 * e), h: Int(c.h * 1.24 * e), passo: 1) { rede.manda(d) }
+                if toda, let d = Rastreador.corta(sd, seq: s, t: t, x: 0, y: 0, w: 9999, h: 9999, passo: 2) { rede.manda(d) }
             }
         }
         if caixa == nil { caixa = procura(pb, H, W) }
@@ -109,6 +114,8 @@ final class Rastreador: NSObject, ObservableObject, ARSessionDelegate {
 
     /// modelo grande enquanto couber no tempo de um quadro; esquentou ou atrasou, desce
     private func escolhe(_ ms: Double) {
+        aquece += 1
+        if aquece < 120 { return }                 // os primeiros quadros sao lentos em qualquer modelo
         tempos.append(ms)
         if tempos.count < 90 { return }
         let med = tempos.sorted()[tempos.count * 9 / 10]; tempos.removeAll()
@@ -123,27 +130,29 @@ final class Rastreador: NSObject, ObservableObject, ARSessionDelegate {
         return Caixa(cx: b.midX * larg, cy: (1 - b.midY) * alt, w: b.width * larg, h: b.height * alt)
     }
 
-    /// 256x192 deitado float -> 96x128 em pe, milimetros, sem os pixels de baixa confianca
-    static func reduz(_ sd: ARDepthData) -> (Data, Int, Int)? {
+    /// 256x192 deitado, metros -> pedaco em pe, milimetros (de 4 em 4), sem os pixels de baixa confianca
+    static func corta(_ sd: ARDepthData, seq: UInt32, t: Double, x: Int, y: Int, w: Int, h: Int, passo n: Int) -> [Data]? {
         let pb = sd.depthMap, W = CVPixelBufferGetWidth(pb), H = CVPixelBufferGetHeight(pb)
         CVPixelBufferLockBaseAddress(pb, .readOnly); defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
         guard let b = CVPixelBufferGetBaseAddress(pb) else { return nil }
-        let passo = CVPixelBufferGetBytesPerRow(pb) / 4, z = b.assumingMemoryBound(to: Float32.self)
-        var cb: UnsafePointer<UInt8>?, cp = 0
+        let linha = CVPixelBufferGetBytesPerRow(pb) / 4, z = b.assumingMemoryBound(to: Float32.self)
+        var cb: UnsafePointer<UInt8>?, cl = 0
         if let c = sd.confidenceMap {
-            CVPixelBufferLockBaseAddress(c, .readOnly); cp = CVPixelBufferGetBytesPerRow(c)
+            CVPixelBufferLockBaseAddress(c, .readOnly); cl = CVPixelBufferGetBytesPerRow(c)
             cb = CVPixelBufferGetBaseAddress(c).map { UnsafePointer($0.assumingMemoryBound(to: UInt8.self)) }
         }
         defer { if let c = sd.confidenceMap { CVPixelBufferUnlockBaseAddress(c, .readOnly) } }
-        let w = H / 2, h = W / 2
-        var o = [UInt16](repeating: 0, count: w * h)
-        for r in 0..<h { for c in 0..<w {
-            let x = 2 * r, y = H - 1 - 2 * c, v = z[y * passo + x]
-            if v > 0, v < 6, cb.map({ $0[y * cp + x] > 0 }) ?? true { o[r * w + c] = UInt16(v * 1000) }
+        let x0 = min(max(x, 0), H - 8), y0 = min(max(y, 0), W - 8)
+        let lw = (min(x + w, H) - x0) / n, lh = (min(y + h, W) - y0) / n
+        if lw < 4 || lh < 4 { return nil }
+        var o = [UInt16](repeating: 0, count: lw * lh)
+        for r in 0..<lh { for c in 0..<lw {
+            let sx = y0 + n * r, sy = H - 1 - (x0 + n * c), v = z[sy * linha + sx]
+            if v > 0, v < 6, cb.map({ $0[sy * cl + sx] > 0 }) ?? true { o[r * lw + c] = UInt16(v * 250 + 0.5) * 4 }
         } }
         let bruto = o.withUnsafeBufferPointer { Data(buffer: $0) }
         guard let zip = try? (bruto as NSData).compressed(using: .zlib) as Data else { return nil }
-        return (zip, w, h)
+        return Empacota.prof(seq: seq, t: t, x0: x0, y0: y0, passo: n, w: lw, h: lh, zip: zip)
     }
 
     private func publica(_ f: ARFrame, _ p: Pontos?, _ larg: CGFloat, _ alt: CGFloat) {

@@ -134,12 +134,14 @@ enum Empacota {
         return q.d
     }
 
-    /// mapa reduzido (milimetros, u16, ja comprimido) cortado em pedacos que cabem num datagrama
-    static func prof(seq: UInt32, t: Double, w: Int, h: Int, zip: Data) -> [Data] {
+    /// pedaco do mapa (milimetros, u16, comprimido) cortado para caber em datagramas.
+    /// x0, y0: canto no mapa inteiro em pe (192x256); passo: 1 = resolucao cheia, 2 = um pixel sim, outro nao
+    static func prof(seq: UInt32, t: Double, x0: Int, y0: Int, passo: Int, w: Int, h: Int, zip: Data) -> [Data] {
         let tam = 1300, n = (zip.count + tam - 1) / tam
         return (0..<n).map { i in
             var q = Pacote(.prof, seq: seq, t: t, parte: i, partes: n)
-            q.poe(UInt16(w)); q.poe(UInt16(h)); q.poe(UInt32(zip.count))
+            for v in [x0, y0, passo, w, h, 0] { q.poe(UInt16(v)) }
+            q.poe(UInt32(zip.count))
             q.d.append(zip.subdata(in: i * tam ..< min((i + 1) * tam, zip.count)))
             return q.d
         }

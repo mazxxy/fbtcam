@@ -22,7 +22,7 @@ import CoreML
         try d.write(to: URL(fileURLWithPath: a[9]))
         var z = [UInt16](); for i in 0..<(96 * 128) { z.append(UInt16((i * 37) % 4000)) }
         let zip = try (z.withUnsafeBufferPointer { Data(buffer: $0) } as NSData).compressed(using: .zlib) as Data
-        var tudo = Data(); for q in Empacota.prof(seq: 7, t: 1.5, w: 96, h: 128, zip: zip) { tudo.append(contentsOf: withUnsafeBytes(of: UInt32(q.count)) { Array($0) }); tudo.append(q) }
+        var tudo = Data(); for q in Empacota.prof(seq: 7, t: 1.5, x0: 3, y0: 5, passo: 1, w: 96, h: 128, zip: zip) { tudo.append(contentsOf: withUnsafeBytes(of: UInt32(q.count)) { Array($0) }); tudo.append(q) }
         try tudo.write(to: URL(fileURLWithPath: a[9] + ".prof"))
     }
 }

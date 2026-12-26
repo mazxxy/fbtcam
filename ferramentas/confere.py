@@ -22,5 +22,5 @@ else:
     assert m.sum() >= 5 and np.median(er[m]) < 12 and er[m].max() < 40, 'Swift nao bate com o Python'
     b = open(d+'/saida.prof', 'rb').read(); i = 0; z = b''
     while i < len(b):
-        n = struct.unpack('<I', b[i:i+4])[0]; q = b[i+4:i+4+n]; i += 4+n; assert q[4] == 2; w_, h_, tot = struct.unpack('<HHI', q[20:28]); z += q[28:]
+        n = struct.unpack('<I', b[i:i+4])[0]; q = b[i+4:i+4+n]; i += 4+n; assert q[4] == 2; x0, y0, ps, w_, h_, _, tot = struct.unpack('<6HI', q[20:36]); assert (x0, y0, ps, w_, h_) == (3, 5, 1, 96, 128); z += q[36:]
     assert len(z) == tot; v = np.frombuffer(zlib.decompress(z, -15), '<u2'); assert (v == (np.arange(96*128)*37) % 4000).all(); print('profundidade: ok')

@@ -16,8 +16,8 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: FBTCam
-        NSCameraUsageDescription: "Captura RGB e LiDAR para o rastreamento de corpo no PC"
-        NSLocalNetworkUsageDescription: "Envia os quadros para o PC pelo cabo/rede local"
+        NSCameraUsageDescription: "A câmera acompanha seu corpo. Nenhuma imagem sai do iPhone"
+        NSLocalNetworkUsageDescription: "Manda a posição do corpo para o seu PC"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UIRequiredDeviceCapabilities: [arkit]
