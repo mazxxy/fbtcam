@@ -1,4 +1,5 @@
 App/Modelos/
+*.chave
 onnx/
 prova_/
 __pycache__/

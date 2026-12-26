@@ -1,8 +1,9 @@
-// Camera do LiDAR direto do AVFoundation -> rede de pose no Neural Engine -> UDP. Nenhuma imagem sai do telefone.
+// Camera do LiDAR direto do AVFoundation -> rede de pose no Neural Engine -> UDP. A imagem so sai se o app do Mac pedir (Previa.swift).
 // O ARKit entregava cada imagem 61 ms depois de vista; assim chega em 23 ms (medido neste aparelho, 1920x1440 a 60).
 // Em troca nao ha posicao da camera: o telefone fica parado, e a inclinacao vem da gravidade.
 import AVFoundation
 import CoreMotion
+import ImageIO
 import SwiftUI
 import Vision
 
@@ -80,6 +81,8 @@ final class Rastreador: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     private var contou = 0, desde = CACurrentMediaTime(), fps = 0.0
     private let ctxPrevia = CIContext(options: [.cacheIntermediates: false])
     private var ultimaPrevia = 0.0
+    private let filaMostra = DispatchQueue(label: "fbt.mostra", qos: .utility)   // imagem para o Mac: nunca atrasa o rastreio
+    private var mostrando = false, ultimaMostra = 0.0, seqMostra: UInt32 = 0
 
     func inicia() {
         UIApplication.shared.isIdleTimerDisabled = true
@@ -260,12 +263,27 @@ final class Rastreador: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         let pes = p.map { min(max($0.conf(15), $0.conf(24)), max($0.conf(16), $0.conf(25))) } ?? 0
         let t = p == nil ? "Entre na frente da câmera" : pes < 0.4 ? "Não vejo seus pés. Afaste um pouco" : !rede.erro.isEmpty ? rede.erro : rede.ligado ? "Rastreando" : "Abra o FBT no PC"
         let d = String(format: "%.0f por segundo, %@, %.0f ms\n%@", fps, redes[qual].nome, tempos.last ?? 0,
-                       rede.ligado ? "PC " + rede.pc : "Endereço deste iPhone: " + Rastreador.ip())
+                       (rede.ligado ? "PC " + rede.pc : "Endereço deste iPhone: " + Rastreador.ip()) + (rede.olhando ? ", imagem no Mac" : ""))
+        if agora - ultimaMostra > (ProcessInfo.processInfo.thermalState.rawValue >= 2 ? 0.5 : 0.15), rede.olhando {
+            trava.lock(); let livre = !mostrando; if livre { mostrando = true }; trava.unlock()
+            if livre { ultimaMostra = agora; let pb = f.pb; filaMostra.async { self.mostra(pb, p, larg, alt, t) } }
+        }
         DispatchQueue.main.async { [self] in
             if let ui = ui { previa = ui }
             if let p = p { pontos = p }
             tamanho = CGSize(width: larg, height: alt); frase = t; detalhe = d
         }
+    }
+
+    private func mostra(_ pb: CVPixelBuffer, _ p: Pontos?, _ larg: CGFloat, _ alt: CGFloat, _ t: String) {
+        autoreleasepool {
+            let e = 330 / larg, i = CIImage(cvPixelBuffer: pb).oriented(.right).transformed(by: .init(scaleX: e, y: e))
+            if let j = ctxPrevia.jpegRepresentation(of: i, colorSpace: CGColorSpaceCreateDeviceRGB(), options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.4]) {
+                seqMostra &+= 1
+                rede.mostra(Previa.fecha(.init(larg: Float(larg), alt: Float(alt), tem: p != nil, pontos: p?.xyc ?? Pontos().xyc, frase: t, jpeg: j), seq: seqMostra))
+            }
+        }
+        trava.lock(); mostrando = false; trava.unlock()
     }
 
     func fala(_ t: String) {

@@ -16,7 +16,7 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: FBTCam
-        NSCameraUsageDescription: "A câmera acompanha seu corpo. Nenhuma imagem sai do iPhone"
+        NSCameraUsageDescription: "A câmera acompanha seu corpo. A imagem só aparece no seu Mac, se o app dele estiver aberto"
         NSLocalNetworkUsageDescription: "Manda a posição do corpo para o seu PC"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]

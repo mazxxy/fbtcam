@@ -15,6 +15,19 @@ final class Rede {
     var aoFalar: ((String) -> Void)?
     static let porta: UInt16 = 8124
     var marca: UInt8?                 // o Mac se apresenta com uma letra a mais no eco
+    private var s2: Int32 = -1, mirante: sockaddr_in?, olhou = -9.0      // o Mac que pediu para ver a imagem
+    /// tem um Mac com a chave certa olhando a imagem agora
+    var olhando: Bool { trava.lock(); defer { trava.unlock() }; return mirante != nil && CACurrentMediaTime() - olhou < 3 }
+    /// a imagem sai por outro socket, sem prioridade: na fila do Wi-Fi o rastreio passa na frente
+    func mostra(_ ds: [Data]) {
+        trava.lock(); let a = mirante; trava.unlock()
+        guard var a = a else { return }
+        if s2 < 0 { s2 = socket(AF_INET, SOCK_DGRAM, 0); var um: Int32 = 1; setsockopt(s2, SOL_SOCKET, SO_NOSIGPIPE, &um, 4) }
+        for d in ds {
+            _ = d.withUnsafeBytes { p in withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                sendto(s2, p.baseAddress, d.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } } }
+        }
+    }
 
     var ligado: Bool { trava.lock(); defer { trava.unlock() }; return alvo != nil && CACurrentMediaTime() - visto < 3 }
     var pc: String {
@@ -50,6 +63,10 @@ final class Rede {
             // o PC procura o iPhone (1) e o Mac (2) ao mesmo tempo: so responde a quem procura por este aparelho
             if b[4] == 10, b[7] != 0, (b[7] == 2) != (marca != nil) { continue }
             let agora = CACurrentMediaTime()
+            if b[4] == Previa.pede || b[4] == Previa.vem {      // o Mac quer ver a imagem: nao mexe em quem recebe o rastreio
+                if marca == nil, b[4] == Previa.pede, Previa.vale(Data(b[0..<k])) { trava.lock(); mirante = de; olhou = agora; trava.unlock() }
+                continue
+            }
             trava.lock(); alvo = de; visto = agora; trava.unlock()
             if b[4] == 10, k >= 28 {                       // ping: devolve o relogio do PC e o meu
                 var tpc = 0.0
