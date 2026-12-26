@@ -74,7 +74,7 @@ final class Rastreador: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     private var ultimaCaixa: Caixa?, vistaEm = 0.0
     private var seq: UInt32 = 0
     private var tempos: [Double] = []
-    private var aquece = 0
+    private var aquece = 0, desceuEm = 0.0, castigo = 30.0       // desceu de modelo: tenta voltar, cada vez esperando mais
     private var vez = UInt32.random(in: 0..<128)                 // muda quando a camera recomeca: o PC zera o que sabia
     private var semPes = 0
     private var ultimaProf: UInt32 = 0
@@ -194,7 +194,8 @@ final class Rastreador: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         if semPes >= 90 { semPes = 0; if let n = procura(pb, H, W) { caixa = n } }        // de tempo em tempo procura a pessoa do zero
         escolhe(ms)
         let K = f.K, (m, normal) = prumo.pose()
-        trava.lock(); let mapa = comProf.contains(s); trava.unlock()
+        // com gente na imagem os pontos ficam prontos antes de o mapa sair: o LiDAR ve um quadro sim, outro nao, entao da para avisar antes
+        trava.lock(); let mapa = comProf.contains(s) || (s &- ultimaProf) % 2 == 0 && s &- ultimaProf <= 6; trava.unlock()
         let calor = UInt32(ProcessInfo.processInfo.thermalState.rawValue) | (mapa ? 0 : 16)       // 16: este quadro vai sem LiDAR, nao espere
         rede.manda([Empacota.pose(
             seq: s, t: t, agora: CACurrentMediaTime(),
@@ -203,14 +204,18 @@ final class Rastreador: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         publica(f, p, H, W)
     }
 
-    /// modelo grande enquanto couber no tempo de um quadro; esquentou ou atrasou, desce
+    /// modelo grande enquanto couber no tempo de um quadro; esquentou ou atrasou, desce. esfriou, tenta de novo
     private func escolhe(_ ms: Double) {
         aquece += 1
         if aquece < 120 { return }                 // os primeiros quadros sao lentos em qualquer modelo
         tempos.append(ms)
         if tempos.count < 90 { return }
-        let med = tempos.sorted()[tempos.count * 9 / 10]; tempos.removeAll()
-        if (med > 15.5 || ProcessInfo.processInfo.thermalState.rawValue >= 2), qual + 1 < redes.count { qual += 1 }
+        let v = tempos.sorted(), med = v[45], alto = v[80]; tempos.removeAll()
+        let quente = ProcessInfo.processInfo.thermalState.rawValue >= 2, agora = CACurrentMediaTime()
+        if qual + 1 < redes.count, quente || med > 15.5 || alto > 20 {
+            castigo = agora - desceuEm < 2 * castigo ? min(castigo * 2, 600) : 30
+            qual += 1; desceuEm = agora; aquece = 100
+        } else if qual > 0, !quente, agora - desceuEm > castigo { qual -= 1; desceuEm = agora; aquece = 60 }
     }
 
     /// acha a pessoa no comeco ou quando some
