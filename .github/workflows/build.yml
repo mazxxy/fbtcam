@@ -1,7 +1,10 @@
 # Compila o IPA num Mac do GitHub. Sai SEM assinatura: quem assina e o Sideloadly,
 # com o Apple ID gratuito (vale 7 dias).
 name: build-ipa
-on: [push, workflow_dispatch]
+on:
+  push:
+    paths-ignore: ["driver/**", ".github/workflows/driver.yml"]
+  workflow_dispatch:
 permissions:
   contents: write
 jobs:

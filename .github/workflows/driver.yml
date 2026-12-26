@@ -1,0 +1,21 @@
+# Compila o driver do SteamVR (rastreadores de corpo) num Windows do GitHub.
+name: driver
+on:
+  push:
+    paths: ["driver/**", ".github/workflows/driver.yml"]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { repository: ValveSoftware/openvr, ref: v2.5.1, path: openvr, sparse-checkout: headers }
+      - uses: ilammy/msvc-dev-cmd@v1
+      - shell: cmd
+        run: |
+          mkdir driver\fbt\bin\win64
+          cl /nologo /std:c++17 /O2 /EHsc /MT /W3 /LD /I openvr\headers driver\fbt.cpp /Fe:driver\fbt\bin\win64\driver_fbt.dll /link /NOIMPLIB
+          del driver\fbt\bin\win64\*.exp driver\fbt\bin\win64\*.lib 2>nul
+      - uses: actions/upload-artifact@v4
+        with: { name: driver_fbt, path: driver/fbt }
