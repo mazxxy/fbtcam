@@ -27,7 +27,7 @@ final class Rastreador: NSObject, ObservableObject, ARSessionDelegate {
     private var seq: UInt32 = 0
     private var tempos: [Double] = []
     private var aquece = 0
-    private var vez: UInt32 = 0                 // muda quando a camera recomeca: o PC zera o que sabia
+    private var vez = UInt32.random(in: 0..<128)                 // muda quando a camera recomeca: o PC zera o que sabia
     private var semPes = 0
     private var pula = false
     private var contou = 0, desde = CACurrentMediaTime(), fps = 0.0
