@@ -1,0 +1,27 @@
+# converte a rede grande para o Mac (segunda camera). so roda quando este arquivo ou o conversor mudam
+name: modelo-mac
+on:
+  push:
+    paths: [".github/workflows/mac.yml"]
+jobs:
+  converte:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - run: pip install "numpy<2" "torch==2.5.0" "coremltools==8.3.0" "onnx==1.17.0" onnx2torch onnxruntime pillow scikit-image
+      - run: |
+          B=https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk
+          curl -sSLo x.zip $B/rtmpose-x_simcc-body7_pt-body7-halpe26_700e-384x288-7fb6e239_20230606.zip
+          echo "0c33d9ba030e7011686e6a7f48fd85df383378216f2f5765ae389c1828685e68  x.zip" | shasum -a 256 -c
+          curl -sSLo l.zip $B/rtmpose-l_simcc-body7_pt-body7-halpe26_700e-384x288-734182ce_20230605.zip
+          echo "03a66ae0aba2130723f96ab30542226e2a48782bd121ff1d8948bd50252e14c2  l.zip" | shasum -a 256 -c
+          mkdir sai
+          for m in x l; do
+            unzip -p $m.zip '*end2end.onnx' > $m.onnx
+            python ferramentas/converte.py $m.onnx 384 288 pose$m.mlpackage
+            xcrun coremlcompiler compile pose$m.mlpackage sai
+          done
+      - uses: actions/upload-artifact@v4
+        with: { name: modelos-mac, path: sai }
