@@ -20,7 +20,11 @@ else:
     assert (seq, t, ag, est) == (7, 1.5, 1.51, 257) and list(f[:7]) == [1, 2, 3, 4, 1440, 1920, .5] and f[22] == 6
     m = cf > .5; er = np.linalg.norm(K[:, :2]-P, axis=1); print('juntas boas', m.sum(), 'erro em pixels de 1440:', er[m].round(1), 'conf dif', np.abs(K[:, 2]-cf)[m].max())
     assert m.sum() >= 5 and np.median(er[m]) < 12 and er[m].max() < 40, 'Swift nao bate com o Python'
-    b = open(d+'/saida.prof', 'rb').read(); i = 0; z = b''
+    b = open(d+'/saida.prof', 'rb').read(); i = 0; ped = []
     while i < len(b):
-        n = struct.unpack('<I', b[i:i+4])[0]; q = b[i+4:i+4+n]; i += 4+n; assert q[4] == 2; x0, y0, ps, w_, h_, _, tot = struct.unpack('<6HI', q[20:36]); assert (x0, y0, ps, w_, h_) == (3, 5, 1, 96, 128); z += q[36:]
+        n = struct.unpack('<I', b[i:i+4])[0]; q = b[i+4:i+4+n]; i += 4+n; assert q[4] == 2; x0, y0, ps, w_, h_, _, tot = struct.unpack('<6HI', q[20:36]); assert (x0, y0, ps, w_, h_) == (3, 5, 1, 96, 128); ped.append((q[5], q[6], q[36:]))
+    n = ped[0][1]; assert [a for a, _, _ in ped] == list(range(n+1)); z = b''.join(x for _, _, x in ped[:n])
+    soma = np.zeros(1300, np.uint8)                          # o ultimo pedaco e o xor dos outros
+    for _, _, x in ped[:n]: soma[:len(x)] ^= np.frombuffer(x, np.uint8)
+    assert soma.tobytes() == ped[n][2], 'pedaco de reserva errado'
     assert len(z) == tot; v = np.frombuffer(zlib.decompress(z, -15), '<u2'); assert (v == (np.arange(96*128)*37) % 4000).all(); print('profundidade: ok')
